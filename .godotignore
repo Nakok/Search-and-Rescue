@@ -1,0 +1,24 @@
+# Ignore Python virtual environment
+trainer/venv/
+trainer/.venv/
+
+# Ignore other common non-asset directories
+.git/
+.github/
+.vscode/
+.idea/
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.tox/
+build/
+dist/
+*.egg-info/
+
+# Ignore logs and checkpoints
+logs/
+checkpoints/
+runs/
+*.log

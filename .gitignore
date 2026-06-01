@@ -1,0 +1,50 @@
+# Exclude paper and docs directories
+Conf_Papers/
+docs/
+
+# Godot 4+ specific ignores
+.godot/
+
+# Python / env / cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.env
+.venv/
+
+# Testing caches
+.pytest_cache/
+
+# Logs and artifacts
+logs/
+models/
+*.log
+
+# ns3 build output
+ns3/build/
+
+# LaTeX build artifacts
+Conf_Papers/*.aux
+Conf_Papers/*.bbl
+Conf_Papers/*.blg
+Conf_Papers/*.log
+Conf_Papers/*.out
+Conf_Papers/*.synctex.gz
+Conf_Papers/*.pdf
+Conf_Papers/*.toc
+Conf_Papers/*.fls
+Conf_Papers/*.fdb_latexmk
+
+# C# / .NET
+bin/
+obj/
+*.user
+.vs/
+
+# Editor / OS
+.vscode/
+.DS_Store
+.ipynb_checkpoints/
+Thumbs.db

@@ -1,0 +1,22 @@
+[gd_scene load_steps=3 format=3 uid="uid://drone1_leader"]
+
+[ext_resource type="Script" path="res://scripts/KinematicQuadrotor.cs" id="1_kinematic"]
+[ext_resource type="Script" path="res://scripts/OptimizedCameraController.cs" id="3_camera"]
+
+[sub_resource type="CapsuleShape3D" id="CapsuleShape3D_1"]
+radius = 0.25
+height = 0.5
+
+[node name="Quadrotor1" type="CharacterBody3D" groups=["quadrotor"]]
+motion_mode = 1
+script = ExtResource("1_kinematic")
+DroneColor = Color(1, 0.2, 0.1, 1)
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0)
+shape = SubResource("CapsuleShape3D_1")
+
+[node name="CameraController" type="Node3D" parent="."]
+script = ExtResource("3_camera")
+
+
