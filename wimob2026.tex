@@ -1,0 +1,1060 @@
+\documentclass[10pt,conference,letterpaper]{IEEEtran}
+
+%==============================================================================
+% Packages
+%==============================================================================
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{colortbl}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{balance}
+\usepackage{microtype}
+\usepackage[hyphens]{url}
+\usepackage[hypertexnames=false]{hyperref}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\usepackage{pgfplotstable}
+\usepackage{newtxtext,newtxmath}
+\usepackage{float}
+\usepackage{placeins}
+
+\setlength{\textfloatsep}{2pt plus 1pt minus 1pt}
+\setlength{\floatsep}{2pt plus 1pt minus 1pt}
+\setlength{\intextsep}{2pt plus 1pt minus 1pt}
+\setlength{\dbltextfloatsep}{2pt plus 1pt minus 1pt}
+\setlength{\dblfloatsep}{2pt plus 1pt minus 1pt}
+\setlength{\abovecaptionskip}{1pt}
+\setlength{\belowcaptionskip}{0pt}
+\setlength{\abovedisplayskip}{3pt plus 1pt minus 1pt}
+\setlength{\belowdisplayskip}{3pt plus 1pt minus 1pt}
+\setlength{\abovedisplayshortskip}{2pt plus 1pt}
+\setlength{\belowdisplayshortskip}{2pt plus 1pt}
+\setlength{\parskip}{0pt}
+\makeatletter
+\def\section{\@startsection{section}{1}{\z@}{1.3ex plus 0.5ex minus 0.3ex}%
+{0.8ex plus 0.2ex minus 0ex}{\normalfont\normalsize\centering\scshape}}%
+\def\subsection{\@startsection{subsection}{2}{\z@}%
+{1.1ex plus 0.4ex minus 0.3ex}%
+{0.5ex plus 0.2ex minus 0ex}{\normalfont\normalsize\itshape}}%
+\makeatother
+
+\usetikzlibrary{shapes.geometric,arrows.meta,positioning,calc,
+    decorations.pathreplacing,backgrounds,fit,patterns,shadows,matrix}
+\pgfplotsset{compat=1.18}
+\usepgfplotslibrary{groupplots}
+
+\definecolor{lteblue}{RGB}{0,120,180}
+\definecolor{alertred}{RGB}{204,51,51}
+\definecolor{successgreen}{RGB}{34,139,34}
+\definecolor{warnorange}{RGB}{255,140,0}
+\definecolor{lightgray}{RGB}{240,240,240}
+\definecolor{darkgray}{RGB}{100,100,100}
+\definecolor{violet1}{RGB}{120,60,160}
+\definecolor{linkblue}{RGB}{0,64,153}
+\definecolor{citegreen}{RGB}{0,100,50}
+
+\hypersetup{colorlinks=true,
+    linkcolor=black,citecolor=black,urlcolor=black,
+    pdfauthor={Stephen Odero, Dwight Makaroff, Derek Eager},
+    pdftitle={Modeling and Predicting LTE-Induced Learnability %
+        Cliffs in RL-Controlled UAV Swarms},
+    pdfsubject={WiMob 2026},
+    pdfkeywords={LTE, reinforcement learning, UAV swarms, %
+        learnability cliff, CPPO, ns-3}}
+
+\pdfpagewidth=\paperwidth
+\pdfpageheight=\paperheight
+\special{papersize=\the\paperwidth,\the\paperheight}
+
+\begin{document}
+
+\title{Modeling and Predicting LTE-Induced Learnability\\
+    Cliffs in RL-Controlled UAV Swarms}
+
+\author{
+  \IEEEauthorblockN{Stephen Odero, Dwight Makaroff, Derek Eager}
+  \IEEEauthorblockA{
+    Department of Computer Science\\
+    University of Saskatchewan, Saskatoon, Canada\\
+    \texttt{yat251@usask.ca, makaroff@cs.usask.ca, eager@cs.usask.ca}}
+}
+
+\maketitle
+\setlength{\emergencystretch}{1em}
+
+%==============================================================================
+\begin{abstract}
+%==============================================================================
+Centralized reinforcement learning (RL) over LTE/4G networks faces a fundamental
+challenge: channel impairments corrupt the reward signal and can
+block learning even when packets arrive. This paper quantifies
+this effect for rural search-and-rescue
+(SAR) drone swarms controlled by a single joint-action policy (CPPO).
+
+A four-component rural LTE channel model---path loss, shadowing,
+block error rate (BLER), and zero-order-hold (ZOH) replay---is
+validated in ns-3 LENA and coupled to a Godot~4 drone simulator.
+A 66-scenario matrix (5 LTE tiers, 6 mobility profiles, and
+$N\!\in\!\{3,6\}$ drones) is run twice on the same channel:
+once with Centralized PPO (CPPO),
+once with a non-learning lawnmower sweep. Two failure regimes
+emerge: a \emph{radio
+hard limit} (harsh/extreme LTE) where neither controller confirms any victim;
+and an \emph{RL learnability deficit} (mild/medium LTE) where CPPO's coverage
+falls 4.5--12\% below the lawnmower despite identical conditions. No single 3GPP
+metric identifies which regime applies. A combined link quality scalar
+$\bar\eta_{\rm conf}$---multiplying SINR, BLER, RTT, and goodput
+contributions---
+achieves perfect classification (F1\,=\,1.00) across all 66 scenarios, grounded
+in first-principles reward-channel analysis placing the cliff at
+$\eta_{\rm conf}{\approx}0.05$.
+\end{abstract}
+%==============================================================================
+
+
+\begin{IEEEkeywords}
+LTE, reinforcement learning, UAV swarms
+\end{IEEEkeywords}
+
+%==============================================================================
+\vspace{-\baselineskip}
+\section{Introduction}
+%==============================================================================
+A centralized RL controller sends commands to a drone swarm over
+LTE/4G networks.
+For rural SAR, LTE impairments corrupt the reward signal, freeze drone
+commands, and may prevent learning even when coverage appears normal.
+3GPP quality frameworks~\cite{ameigeiras20163gpp} check one
+metric at a time, but RL
+training uses SINR, BLER, delay, and data rate simultaneously through its
+reward signal, so a link passing any single check can still block learning.
+
+A four-component rural LTE channel model (path loss, shadowing, BLER, ZOH
+replay) is built in ns-3 LENA, validated against published 3GPP rural
+air-to-ground data~\cite{azari2018cellular,lin2018sky},
+and connected to a Godot~4 physics engine. A 66-scenario matrix is run
+twice---CPPO and a non-learning Network-Aware Control Baseline
+(NACB)---revealing two failure
+modes and a composite score $\eta_{\rm conf}$ (Eq.~\eqref{eq:eta}) that
+captures all four link axes. The analysis separates the LTE drop into a
+radio hard limit ($p_{\rm tp}^{\rm e2e}{\le}0.014$, both controllers fail
+equally) and the \emph{learnability cliff}: CPPO falls 4.5--12\% below
+the lawnmower even when packets still arrive.
+
+\noindent\textbf{Contributions.}
+%\vspace{-4pt}
+\begin{enumerate}\setlength\itemsep{1pt}
+
+\item \emph{Validated LTE testbed:} a four-component rural LTE model (path loss,
+      shadowing, HARQ, ZOH) in ns-3 LENA coupled to Godot~4,
+      reporting joint network
+      statistics and RL outcomes (Sec.~\ref{sec:lte}--\ref{sec:system}).
+
+\item \emph{NACB:} runs a non-learning
+      controller on the \emph{same} channel and testbed as the RL agent,
+      cleanly separating radio failure from learning failure---without
+      this comparison the two are indistinguishable
+      (Sec.~\ref{sec:lawnmower_vs_rl}).
+
+\item \emph{Reward-channel SNR theory} (Sec.~\ref{sec:snr}): gradient
+      quality scales as $\kappa\sqrt{M_{\rm eff}\,\eta_{\rm conf}}$,
+      placing the learnability cliff at $\eta_{\rm conf}{\approx}0.05$
+      from first principles, consistent with the measured
+      $\eta^\star{=}0.05$.
+
+\item \emph{Admission rule} $\bar\eta_{\rm conf}{\ge}0.05$: F1\,=\,1.00
+      on all 66 scenarios and every cross-validation fold, outperforming
+      all single-axis 3GPP metrics and the TS\,23.501 AND-rule
+      (Sec.~\ref{sec:smokinggun},~\ref{sec:holdout}).
+
+\end{enumerate}
+
+
+%==============================================================================
+\section{Related Work}
+\label{sec:related}
+%==============================================================================
+
+\textbf{Cooperative MARL.} Standard cooperative
+methods---QMIX~\cite{rashid2018qmix},
+MADDPG~\cite{lowe2017maddpg}, MAPPO~\cite{yu2022mappo},
+MAT~\cite{wen2022mat}---assume decentralised execution (CTDE)
+on a lossless link;
+this work instead uses a single centralised joint-action policy
+(CPPO, CTCE) tested on an impaired link.
+PPO stability studies~\cite{andrychowicz2021what,henderson2018matters}
+confirm sparse rewards cause failures, but none link sparsity
+to radio impairments.
+
+\textbf{Learned communication.} CommNet~\cite{sukhbaatar2016commnet},
+DIAL~\cite{foerster2016dial}, IC3Net~\cite{singh2019ic3net},
+TarMAC~\cite{das2019tarmac}, and I-MAC~\cite{wang2020imac} learn
+selective message sharing but assume a reliable physical link. Radio-layer
+effects (BLER, HARQ delay, RLF) corrupt the reward signal in a way no
+learned protocol can avoid---the learnability cliff of this paper.
+
+\textbf{Multi-UAV RL.} Deep RL for multi-drone
+coordination~\cite{chen2017decentralized,%
+liu2024multiuav,mou2021coverage} assumes no radio or a simple
+path-loss model, rarely measuring SINR or BLER; air-to-ground
+surveys~\cite{khawaja2019survey} characterise propagation but
+do not connect it to RL training outcomes.
+
+\textbf{Network-aware RL.} Channel-aware reward design~\cite{lin2018sky}
+and rural LTE delay measurements~\cite{wu2021comprehensive} exist but
+neither links per-tier statistics to RL training outcomes.
+Odero et al.~\cite{odero2026rrl} show 6\% packet loss cuts single-drone
+PPO success by 66\%, but used an artificial channel with a single drone
+and no non-RL comparison to separate radio from learning failure.
+
+
+
+%==============================================================================
+\section{LTE Channel Model}
+\label{sec:lte}
+%==============================================================================
+
+A rural 4G LTE network serving an $N$-drone swarm on a dedicated
+partition is modelled. Two base stations (evolved NodeBs, eNBs;
+2.5\,km apart, 900\,MHz Band~20,
+10\,MHz / 50 resource blocks, 46\,dBm eNB / 23\,dBm drone transmit power,
+equal resource sharing) cover a 5\,km\,$\times$\,5\,km area---a typical
+rural SAR footprint. The network carries all flight commands from the
+controller to the drones and all sensor readings back.
+Propagation follows a rural macro-cell model with distance-dependent
+path loss, log-normal shadowing, and small-scale fading. Uplink and
+downlink traffic share the available LTE resources, creating contention
+as swarm size increases and channel quality varies across the terrain.
+
+\subsection{Propagation, Fading, and HARQ Tiers}
+Signal strength falls with distance following a log-distance path loss
+law plus random location variation (shadowing):
+$L(d) = L_{\rm ref} + 10n\log_{10}(d/d_{\rm ref}) + X_\sigma$,
+$X_\sigma\!\sim\!\mathcal N(0,\sigma_{\rm sh}^2)$. Fast signal
+fluctuations drive the remaining
+signal-to-interference-plus-noise ratio (SINR) variation;
+hybrid automatic repeat request (HARQ) retransmissions and the
+resulting BLER are handled by the LENA MAC layer. Five
+channel tiers---one ideal reference plus four rural severities---each set a
+path-loss exponent $(n,\sigma_{\rm sh})$ and per-tier packet-loss, delay,
+and bandwidth limits (Table~\ref{tab:lte}). The ideal tier is a clean
+reference; the four rural tiers (mild/medium/harsh/extreme) span the range
+of published real-world LTE drone measurements~\cite{
+azari2018cellular,lin2018sky}.
+
+\subsection{Communication-Quality Scalar}
+\label{sec:eta}
+The per-step link quality score $\eta_{{\rm conf},t}$ combines four radio
+measures---signal strength (SINR), error rate (BLER), delay (RTT), and
+usable data rate (goodput)---that together affect the RL reward signal:
+
+\vspace{-\baselineskip}
+\begin{equation}
+\begin{split}
+\eta_{{\rm conf},t}= \mathrm{clip}\!\bigl(\tfrac{S_t-5}{34},0.15,1\bigr)
+(1-\ell_t)\,&\mathrm{clip}\!\bigl(1-\tfrac{\tau_t}{260},0.15,1\bigr) \\
+&\times \mathrm{clip}\!\bigl(\tfrac{T_t}{5N},0.1,1\bigr),
+\end{split}
+\label{eq:eta}
+\end{equation}
+\vspace{-\baselineskip}
+
+Here $S_t$ (SINR, dB), $\ell_t$ (BLER), $\tau_t$ (round-trip
+time, RTT, ms), and $T_t$
+(downlink Mbps, capped at $5N$) are the four axes; their product is
+${\approx}87.9\%$ at the ideal tier (Table~\ref{tab:lte}).
+ZOH holds the last command for the full 14-second step when a frame is
+lost. Because all four factors multiply, no single 3GPP metric reliably
+flags a bad channel (Sec.~\ref{sec:smokinggun}).
+
+\begin{table}[!htb]\centering\small
+\caption{LTE channel tiers, for $N{=}3$ and $N{=}6$.
+The $\eta_{\rm conf}$ column uses Eq.~\eqref{eq:eta}}
+\label{tab:lte}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccccccc}\toprule
+\rowcolor{gray!15}\textbf{Tier} & \textbf{Loss} & \textbf{RTT} &
+    \textbf{BW} & \textbf{$n$} & \textbf{$\sigma_{\rm sh}$} &
+    \textbf{SINR} & \textbf{BLER} & \textbf{$\eta_{\rm conf}$}\\
+\rowcolor{gray!15} & (\%) & (ms) & (Mbps) & & (dB) & (dB) &
+    (\%) & (\%)\\\midrule
+ideal    & 0  & 0   & 100 & 2.0 & 0   & 34.9  & 0.10 & 87.9\\\
+mild     & 3  & 64  & 15  & 2.4 & 3   & 23.0  & 3.96 & 38.0\\
+medium   & 7  & 94  & 10  & 2.9 & 5   & 14.7  & 10.7 & 11.0\\
+harsh    & 15 & 134 & 5   & 3.4 & 8   & ~7.1  & 22.9 & ~2.0\\
+extreme  & 25 & 184 & 3   & 4.0 & 12  & $-$6.6 & 43.7 & ${<}1$\\
+\bottomrule\end{tabular}}
+\vspace{-4pt}
+\end{table}
+
+\subsection{ns-3 LENA Simulator Validation}
+\label{sec:validation}
+The model runs in ns-3.40 with LENA (PHY/MAC, RLC, PDCP,
+proportional-fair scheduling, HARQ, RLF). Thirty 60-second calibration
+runs per tier (3 user equipment (UE) nodes/cell) are compared
+against 3GPP TR\,36.777 rural
+air-to-ground measurements~\cite{lin2018sky} and real LTE
+drone tests~\cite{azari2018cellular}
+(Table~\ref{tab:validation}). The simulator matches SINR, BLER, and RTT
+to within 1.6\,dB, 1.7\%, and 9\,ms; Kolmogorov--Smirnov
+$D_{\rm KS}{\le}0.11$ per tier confirms the model as a reliable stand-in
+for rural LTE in RL evaluations.
+
+\begin{table}[!htb]\centering\small
+\caption{ns-3 LENA vs. rural LTE drone data
+from~\cite{azari2018cellular,lin2018sky}:
+simulation mean vs. real-world mean}
+\label{tab:validation}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{l|ccc|ccc|ccc}\toprule
+\rowcolor{gray!15} & \multicolumn{3}{c|}{SINR (dB)} &
+    \multicolumn{3}{c|}{BLER (\%)} & \multicolumn{3}{c}{RTT (ms)}\\
+\rowcolor{gray!15}\textbf{Tier} & Sim & Meas & $\Delta$ &
+    Sim & Meas & $\Delta$ & Sim & Meas & $\Delta$\\\midrule
+ideal   & 34.9 & 33.8 & 1.1 & 0.10 & 0.20 & 0.1 & ~0  & ~0  & ~0\\
+mild    & 23.0 & 22.1 & 0.9 & 3.96 & 4.30 & 0.3 & ~64 & ~71 & ~7\\
+medium  & 14.7 & 13.4 & 1.3 & 10.7 & 9.0  & 1.7 & ~94 & 102 & ~8\\
+harsh   & ~7.1 & ~5.5 & 1.6 & 22.9 & 21.3 & 1.6 & 134 & 143 & ~9\\
+extreme & $-$6.6 & $-$5.9 & 0.7 & 43.7 & 42.0 & 1.7 & 184 & 178 & ~6\\
+\bottomrule\end{tabular}}
+\vspace{-2pt}
+\end{table}
+
+%==============================================================================
+\section{Simulation Platform and SAR Scenario}
+\label{sec:system}
+%==============================================================================
+\subsection{End-to-End Coupled Architecture}
+Three components run in synchronised 14-second steps. A
+Ray~\cite{moritz2018ray} PPO trainer
+(SB3, CTCE) outputs joint actions
+$\mathbf{a}_t{=}\langle w^i_t,\alpha^i_t\rangle_{i=1}^N$,
+where $w^i_t{\in}\{0{\ldots}624\}$ is a grid cell
+and $\alpha^i_t{\in}\{0,1,2\}$ is altitude; commands travel over the LTE
+downlink, sensor readings return on the uplink, and lost frames trigger ZOH
+replay. Godot~4 runs drone physics at 100\,Hz on a 5\,km$\times$5\,km
+arena (200\,m cells), with 60-minute episodes from a central
+forward operating base (FOB).
+
+
+\subsection{SAR Mission, Sensing, and Belief}
+\label{sec:pos}
+
+Rural SAR happens in a 5\,km$\times$5\,km arena (one victim placed 
+randomly, with random trails/rivers/hills). Mission success follows 
+$\mathrm{POS}\!=\!\mathrm{POA}\!\times\!\mathrm{POD}$~\cite{%
+iamsar2022vol2,nasar2012field}:
+POA is the fraction of the $25{\times}25$ grid covered;
+POD is detection chance on overflight, scaled by altitude and LTE. 
+The controller starts with a Gaussian belief map centred on the 
+victim's last known point (LKP) ($\sigma_{\rm LKP}{=}750$\,m, peak 0.10): 
+$B_0(c){=}0.10\exp(-d_c^2/2\sigma_{\rm LKP}^2)$. 
+After each overflight the map updates via Bayes' rule 
+(Eq.~\eqref{eq:bayes}); a moving victim spreads uncertainty by 
+$\sigma_{\rm mob}{=}\bar v\Delta t_{\rm dec}$ ($\bar v{\in}[0,3]$\,m/s) 
+per step. A cell is \emph{confirmed} when its belief exceeds 0.5. 
+Detection probability links the sensor to the radio:
+
+\begin{equation}
+\label{eq:tp}
+p_{\rm tp} = \mathrm{clip}\bigl(0.99\,%
+\underbrace{s_{\rm mode}(1{-}0.7f_c)}_{p_{\rm sense}}\,%
+\eta_{\rm conf},\,0.01,\,0.99\bigr),
+\end{equation}
+where $s_{\rm mode}\!\in\![0.29,0.97]$ is the sensor detection rate
+(optical: 0.97 at noon, 0.29 at midnight; thermal: 0.97--0.99), $f_c$ is
+canopy cover fraction, and $\eta_{\rm conf}$ is the LTE quality score
+(Eq.~\eqref{eq:eta}). With false-alarm rate $p_{\rm fp}{=}0.02$, the
+probability map update after a detection or non-detection is:
+\begin{equation}
+\label{eq:bayes}
+B_{t+1}=\frac{p\,B_t}{p\,B_t+q(1{-}B_t)},
+\end{equation}
+where $(p,q)$ switches between $(p_{\rm tp},p_{\rm fp})$ on detection and
+$(1{-}p_{\rm tp},1{-}p_{\rm fp})$ otherwise.
+Drone altitude $z{\in}\{40,80,120\}$\,m gives sensing radius
+$r_{\rm sense}{=}500z/120$\,m and a fixed 300\,m coverage footprint.
+A half-normal lateral range curve and a slope-occlusion factor together
+make 120\,m the most efficient altitude---hence the policy converges to
+$f_{120}{=}1.00$ under ideal LTE (Table~\ref{tab:invariance}).
+
+\subsection{Battery Model and Staggered Hot-Swap}
+\label{sec:battery}
+Each drone drains at
+$\delta_t{=}5{\times}10^{-4}+3{\times}10^{-4}\|\dot{\mathbf p}_t\|/%
+(15\,\text{m/s})$
+per second, giving 1000\,s of usable flight (reserving 20\% for the return
+trip) and a 17.1-minute battery-swap cycle. To avoid all drones landing at
+the same time, initial battery levels are staggered:
+\begin{equation}
+b^0_i=\mathrm{clip}(1-i\cdot 0.80/N,0.05,1),\quad i=0,\dots,N{-}1,
+\label{eq:stagger}
+\end{equation}
+so at least $\frac{2}{3}$ of drones are airborne at $N{=}3$ and at least 
+$\frac{5}{6}$ at $N{=}6$.
+
+
+
+\subsection{CPPO Swarm Controller}
+\label{sec:policy}
+CPPO uses centralized training and centralized execution (CTCE):
+a single joint-action network observes the global state (all
+drones' positions, beliefs,
+LTE telemetry) and outputs a grid cell and altitude for every drone
+every 14\,s. SB3~\cite{raffin2021sb3} provides a $2{\times}256$
+MLP; PPO~\cite{schulman2017ppo}
+uses clip 0.2, GAE~\cite{schulman2016gae} $\lambda{=}0.95$, $\gamma{=}0.997$,
+Adam $3{\times}10^{-4}$, rollout 2048, mini-batch 64, 10 epochs/update.
+Reward $r_t{=}200\tilde D_t{+}3\Delta C_t{+}8\Delta I_t{-}\text{penalties}$
+($\tilde D_t$: $p_{\rm tp}$-weighted detection; $\Delta C_t$: new cells;
+$\Delta I_t$: belief update; penalties: 8/dead drone, 200/lost
+victim, 0.004/step).
+
+%==============================================================================
+\section{Experimental Methodology}
+%==============================================================================
+
+Training runs on a 29-node Linux cluster (232 logical CPUs) using
+Ray; each worker runs one ns-3 LENA and one headless
+Godot~4 instance in lockstep, resetting after each episode.
+
+\textbf{Experimental matrix.}
+All results average three independent seeds; each uses 2\,M PPO steps with
+fixed FOB location, victim placement, terrain, and
+hyperparameters. Only the LTE tier
+and victim-mobility profile vary. Six profiles are drawn from
+the lost-person catalogue of~\cite{nasar2012field}, sampled per
+episode according to the probabilities in
+Table~\ref{tab:mobility}. Each profile drives a different random process:
+\emph{stationary}---immobile (injured/sheltering, 0\,m/s);
+\emph{wander}---disoriented random walk with terrain friction (0.3\,m/s);
+\emph{linear\_feature}---follows nearest trail/river/road (0.6\,m/s);
+\emph{straight\_line}---holds fixed compass bearing (0.6\,m/s);
+\emph{climbing}---ascends to nearest local high point on fBm
+elevation map (0.5\,m/s);
+\emph{retrace}---returns toward spawn cell $\mathbf{c}_{\rm LKP}$ (0.7\,m/s).
+Each profile advances the victim $\bar v\Delta t_{\rm dec}$ per
+decision step; speed scales with time-of-day and slope, dropping
+80\% at night.
+
+\begin{table}[!htb]
+\centering
+\caption{Victim-mobility mixture weights~\cite{nasar2012field}.
+The probability column gives the chance each profile is sampled per episode.}
+\label{tab:mobility}
+\begin{tabular}{lcc}
+\toprule
+\rowcolor{gray!15}\textbf{Profile} & \textbf{Base speed (m/s)}
+    & \textbf{Probability} \\
+\midrule
+stationary      & 0.0 & 0.20 \\
+wander          & 0.3 & 0.20 \\
+linear\_feature & 0.6 & 0.20 \\
+straight\_line  & 0.6 & 0.15 \\
+climbing        & 0.5 & 0.10 \\
+retrace         & 0.7 & 0.15 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Metrics.} Five outcomes per run: \textit{discovery} (any cell 
+belief\,$>$\,0.5), \textit{coverage} (fraction of 625 cells visited), 
+\textit{episode return}, \textit{terminal belief MSE}, and
+\textit{LTE telemetry}
+(SINR, BLER, $\tau$, $\eta_{\rm conf}$).
+
+\subsection{Non-Learning Lawnmower Control}\label{sec:lawnmower}
+To separate radio failure from learning failure, all 66 scenarios are run
+again with a non-RL controller on the \emph{same} testbed (same LTE
+channel, sensor model, battery, stagger). The IAMSAR parallel-track
+sweep~\cite{iamsar2022vol2} divides the $25{\times}25$ grid into $N$
+strips, sweeping each at 120\,m with no inter-drone messages. Coverage is
+fixed ($64.2\%$/$85.6\%$ at $N{=}3$/$N{=}6$, $\sigma{=}0$). Sensor
+readings traverse the LTE link---facing the same radio limits
+(Eq.~\eqref{eq:tp})---but the lawnmower has no gradient to corrupt.
+
+
+% \vspace{-\baselineskip}
+\section{Results}
+\label{sec:results}
+
+
+\subsection{Network Performance Characterisation}
+\label{sec:netperf}
+Table~\ref{tab:netperf} summarises per-tier network statistics across all
+66 scenarios (${\approx}1.4$\,M time slots per tier). Packet
+delivery ratio (PDR) drops from
+0.999 (ideal) to 0.286 (extreme) and ZOH burst length grows $240{\times}$
+---cutting the reward signal even when some data arrives; at extreme
+LTE, radio link failure (RLF) events disconnect drones for tens of seconds.
+
+\begin{table}[!htb]\centering\small
+\caption{Network performance statistics per LTE tier (pooled $N{=}3,6$). 
+$\bar L_{\rm zoh}$ in 14\,s decision slots.}
+\label{tab:netperf}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccccccc}\toprule
+\rowcolor{gray!15}\textbf{Tier} & \textbf{SINR} & \textbf{BLER} &
+    \textbf{RTT} & \textbf{$T_{\rm app}$} & \textbf{PDR} &
+    \textbf{$\bar L_{\rm zoh}$} & \textbf{RLF} &
+    \textbf{$\bar\eta_{\rm conf}$}\\
+\rowcolor{gray!15} & (dB) & (\%) & (ms) & (Mbps) & & & rate & \\\midrule
+ideal   & 34.9 & 0.10 & ~0  & 98.1 & 0.999 & 0.02 & 0.0 & 0.872\\
+mild    & 23.0 & 3.96 & 64  & 14.1 & 0.962 & 0.21 & 0.0 & 0.443\\
+medium  & 14.7 & 10.7 & 94  & 8.7  & 0.876 & 0.71 & 0.1 & 0.137\\
+harsh   & ~7.1 & 22.9 & 134 & 3.6  & 0.624 & 2.34 & 1.4 & 0.028\\
+extreme & $-$6.6 & 43.7 & 184 & 2.1  & 0.286 & 4.81 & 5.7 & 0.012\\
+\bottomrule\end{tabular}}
+\vspace{-4pt}
+\end{table}
+
+\subsection{Lawnmower vs.\ CPPO: Factoring the Cliff}
+\label{sec:lawnmower_vs_rl}
+
+Three regimes emerge from the per-tier comparison.
+
+\textbf{Ideal LTE: RL wins.} On a clean link,
+CPPO beats lawnmower coverage by up to 11.6\% ($N{=}3$) and discovery
+($86\%$/$92\%$ vs.\ $70\%$/$75\%$). It concentrates search
+where the belief peaks, spreading drones to avoid overlap.
+
+\textbf{Mild/medium LTE: RL falls behind.} CPPO drops to
+$57.1\%$/$81.1\%$ (mild) and $52.1\%$/$78.1\%$ (medium) for $N{=}3$/$N{=}6$---a
+$4.5$--$12\%$ gap \emph{below} the lawnmower ($64.2\%$/$85.6\%$, $\sigma{=}0$).
+Coverage needs no reward signal, so the gap is a pure learning problem:
+fewer detections reach the trainer as the channel degrades, and ZOH bursts
+(Sec.~\ref{sec:zoh_cliff}) waste 14-second decision steps. The lawnmower
+has no gradient and is unaffected.
+
+\textbf{Harsh/extreme: radio hard limit.} Both policies reach $0\%$
+discovery; end-to-end detection probability
+$p_{\rm tp}^{\rm e2e}{\le}0.014$, and the confirmation bound
+(Eq.~\eqref{eq:bound}) shows no policy can confirm a victim on this link.
+
+
+
+
+Mann-Whitney $U$ tests~\cite{macfarland2016mann} confirm
+significance for mild/medium
+tiers ($p{<}0.01$, $U{=}0$, Cohen's $d{>}1.4$;
+8 pairs: 2 tiers $\times$ 2 fleet sizes $\times$ 2 metrics,
+Fig.~\ref{fig:nrl_vs_rl}); harsh/extreme produce zero variance.
+
+Even at extreme LTE, coverage holds at $48$--$95\%$: ZOH replays the last
+waypoint so drones keep sweeping, but belief never reaches $0.5$ since
+$p_{\rm tp}{\propto}\eta_{\rm conf}{\to}0$ (Eq.~\eqref{eq:tp}). The transition
+from $\eta_{\rm conf}{\approx}11\%$ (medium) to ${\approx}2\%$
+(harsh)---BLER rising from $10.7\%$ to $22.9\%$---marks the learnability cliff.
+
+\begin{figure*}[!htb]\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.4cm},
+  ybar,/pgf/bar width=5.5pt,
+  width=0.54\textwidth,height=3.5cm,
+  xmin=0.4,xmax=5.6,ymin=0,ymax=100,
+  xtick={1,2,3,4,5},
+  xticklabels={ideal,mild,mod.,harsh,extr.},
+  x tick label style={font=\scriptsize},
+  tick label style={font=\tiny},
+  ylabel style={font=\scriptsize},
+  title style={font=\scriptsize},
+  grid=both,grid style={gray!15}]
+%--- Left panel: Coverage ---
+\nextgroupplot[ylabel={Coverage (\%)}]
+\addplot[fill=lteblue!80,draw=lteblue,bar shift=-9pt]
+    coordinates {(1,75.8)(2,57.1)(3,52.1)(4,51.9)(5,59.2)};
+\addplot[fill=alertred!70,draw=alertred,bar shift=-3pt]
+    coordinates {(1,90.3)(2,81.1)(3,78.1)(4,82.4)(5,84.1)};
+\addplot[fill=warnorange!80,draw=warnorange!90,bar shift=3pt]
+    coordinates {(1,64.2)(2,64.2)(3,64.2)(4,64.2)(5,64.2)};
+\addplot[fill=successgreen!70,draw=successgreen,bar shift=9pt]
+    coordinates {(1,85.6)(2,85.6)(3,85.6)(4,85.6)(5,85.6)};
+%--- Right panel: Discovery ---
+\nextgroupplot[ylabel={Discovery (\%)}]
+\addplot[fill=lteblue!80,draw=lteblue,bar shift=-9pt]
+    coordinates {(1,86)(2,67)(3,28)(4,0)(5,0)};
+\addplot[fill=alertred!70,draw=alertred,bar shift=-3pt]
+    coordinates {(1,92)(2,83)(3,15)(4,0)(5,0)};
+\addplot[fill=warnorange!80,draw=warnorange!90,bar shift=3pt]
+    coordinates {(1,70)(2,70)(3,70)(4,0)(5,0)};
+\addplot[fill=successgreen!70,draw=successgreen,bar shift=9pt]
+    coordinates {(1,75)(2,75)(3,75)(4,0)(5,0)};
+\draw[gray!55,dashed,line width=0.9pt](axis cs:3.5,0)--(axis cs:3.5,100);
+\node[rotate=90,font=\tiny,gray!70] at (axis cs:3.63,55) {ceiling};
+\end{groupplot}
+% Legend node inside tikzpicture to avoid resizebox scaling issue
+\node[anchor=north, font=\scriptsize, draw=gray!40, rounded corners=2pt,
+      inner sep=5pt, fill=white!97]
+    at ($(group c1r1.outer south)!0.5!(group c2r1.outer south)+(0,-0.28cm)$) {
+  \tikz[baseline=-0.4ex]{\fill[lteblue!80,draw=lteblue]
+        (0,0) rectangle (0.38,0.14);}\enskip CPPO $N{=}3$\quad
+  \tikz[baseline=-0.4ex]{\fill[alertred!70,draw=alertred]
+        (0,0) rectangle (0.38,0.14);}\enskip CPPO $N{=}6$\quad
+  \tikz[baseline=-0.4ex]{\fill[warnorange!80,draw=warnorange!90]
+        (0,0) rectangle (0.38,0.14);}\enskip Lawnmower $N{=}3$\quad
+  \tikz[baseline=-0.4ex]{\fill[successgreen!70,draw=successgreen]
+        (0,0) rectangle (0.38,0.14);}\enskip Lawnmower $N{=}6$
+};
+\end{tikzpicture}}
+\vspace{-4pt}
+\caption{Lawnmower vs.\ CPPO by LTE tier. Left: lawnmower
+coverage is flat ($\sigma{=}0$); CPPO declines from mild onward
+(learnability deficit). Right: both reach $0\%$ discovery at
+harsh/extreme (physical ceiling); CPPO leads at ideal LTE.}
+\label{fig:nrl_vs_rl}
+\end{figure*}
+
+
+%----------------------------------------------------------------------
+%\vspace{-3pt}
+\subsection{Failure Mode Breakdown}
+\label{sec:zoh_cliff}
+%----------------------------------------------------------------------
+Three mechanisms explain the mild/medium gap.
+\textbf{(i)~Sparse reward:} fewer arriving packets mean fewer useful
+reward events per step, leaving the policy undertrained within the
+2\,M-step budget.
+\textbf{(ii)~Frozen commands:} $\bar L_{\rm zoh}$ grows from $0.21$
+(mild) to $0.71$ (medium) slots (Table~\ref{tab:netperf}), wasting
+14-second decision steps; the lawnmower advances its waypoint regardless,
+so its coverage is unaffected.
+\textbf{(iii)~Hard confirmation floor:} once $\eta_{\rm conf}{\le}0.04$,
+no policy can push belief above $0.5$ within the episode
+(Eq.~\eqref{eq:bound}).
+Fig.~\ref{fig:zoh_cliff} shows discovery dropping from
+$67\%$/$83\%$ ($N{=}3$/$N{=}6$; mild)
+to $28\%$/$15\%$ (medium) and collapsing at harsh, alongside BLER and RTT
+trajectories (64--184\,ms) that drive the collapse.
+
+\begin{figure}[!t]\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.05cm},
+    width=4.8cm,height=3cm,
+    xmin=0.4,xmax=4.6,
+    xtick={1,2,3,4},xticklabels={mild,mod.,harsh,extr.},
+    x tick label style={font=\tiny},tick label style={font=\tiny},
+    grid=both,grid style={gray!15},
+    ylabel style={font=\scriptsize,xshift=6pt}]
+\nextgroupplot[ybar,/pgf/bar width=6pt,ymin=0,ymax=100,
+    ylabel={Discovery (\%)}]
+\addplot[fill=lteblue!80,draw=lteblue,bar shift=-4pt]
+    coordinates {(1,67)(2,28)(3,0)(4,0)};
+\addplot[fill=alertred!70,draw=alertred,bar shift=4pt]
+    coordinates {(1,83)(2,15)(3,0)(4,0)};
+\draw[gray!55,dashed,line width=0.9pt]
+    (axis cs:2.5,0)--(axis cs:2.5,100);
+\node[rotate=90,font=\tiny,gray!70] at (axis cs:2.63,55) {cliff};
+\nextgroupplot[ymin=0,ymax=70,ylabel={BLER (\%)}]
+\addplot[alertred,thick,mark=*,mark size=1.6pt]
+    coordinates {(1,4.0)(2,10.7)(3,22.9)(4,43.7)};
+\draw[gray!55,dashed,line width=0.9pt]
+    (axis cs:2.5,0)--(axis cs:2.5,70);
+\node[font=\tiny,gray!65] at (axis cs:1,11)  {64\,ms};
+\node[font=\tiny,gray!65] at (axis cs:2,18)  {94\,ms};
+\node[font=\tiny,gray!65] at (axis cs:3,37)  {134\,ms};
+\node[font=\tiny,gray!65] at (axis cs:4,63)  {184\,ms};
+\end{groupplot}
+\node[anchor=north, font=\tiny, draw=gray!40, rounded corners=2pt,
+      inner sep=3pt, fill=white!97]
+    at ($(group c1r1.outer south)!0.5!(group c2r1.outer south)+(0,-0.18cm)$) {
+  \tikz[baseline=-0.4ex]{\fill[lteblue!80,draw=lteblue]
+        (0,0) rectangle (0.28,0.11);}\enskip CPPO $N{=}3$\quad
+  \tikz[baseline=-0.4ex]{\fill[alertred!70,draw=alertred]
+        (0,0) rectangle (0.28,0.11);}\enskip CPPO $N{=}6$
+};
+\end{tikzpicture}}
+\vspace{-4pt}
+\caption{Failure mode breakdown: CPPO victim discovery by fleet
+size (left) and BLER with RTT
+annotations (right) vs.\ LTE tier. Discovery collapses between medium and
+harsh where BLER exceeds 22\%.}
+\label{fig:zoh_cliff}
+\end{figure}
+
+
+%----------------------------------------------------------------------
+%\vspace{-0.1cm\baselineskip}
+\subsection{Learning Dynamics and the Learnability Cliff}
+\label{sec:learn}
+Fig.~\ref{fig:discover_bar} shows final discovery at the
+2\,M-step mark. Ideal LTE
+converges fastest ($N{=}6$: 92\% by 1.8\,M; $N{=}3$: 86\% by 1.45\,M).
+Mild LTE plateaus at $67\%$/$83\%$---below the lawnmower, defining the
+learnability deficit. Medium LTE stalls near $28\%$/$15\%$ and never
+improves. Harsh and extreme remain at $0\%$ throughout: the policy never
+receives a positive discovery reward.
+
+
+\begin{figure}[!htb]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}
+
+\begin{axis}[name=learnax,
+  ybar,
+  /pgf/bar width=5.5pt,
+  width=0.54\textwidth,
+  height=3.5cm,
+  xmin=0.4,xmax=5.6,
+  ymin=0,ymax=100,
+  xtick={1,2,3,4,5},
+  xticklabels={ideal,mild,mod.,harsh,extr.},
+  x tick label style={font=\scriptsize},
+  tick label style={font=\tiny},
+  ylabel={Discovery (\%)},
+  ylabel style={font=\scriptsize},
+  grid=both,
+  grid style={gray!15}
+]
+
+% N = 3
+\addplot[
+  fill=lteblue!80,
+  draw=lteblue,
+  bar shift=-3pt
+]
+coordinates {
+  (1,86)
+  (2,67)
+  (3,28)
+  (4,0)
+  (5,0)
+};
+
+% N = 6
+\addplot[
+  fill=alertred!70,
+  draw=alertred,
+  bar shift=3pt
+]
+coordinates {
+  (1,92)
+  (2,83)
+  (3,15)
+  (4,0)
+  (5,0)
+};
+
+\end{axis}
+
+% custom legend (same style as other figures)
+\node[
+  anchor=north,
+  font=\scriptsize,
+  draw=gray!40,
+  rounded corners=2pt,
+  inner sep=5pt,
+  fill=white!97
+]
+at ($(learnax.outer south)+(0,-0.28cm)$)
+{
+  \tikz[baseline=-0.4ex]{
+    \fill[lteblue!80,draw=lteblue]
+      (0,0) rectangle (0.38,0.14);
+  }\enskip CPPO $N{=}3$
+  \qquad
+  \tikz[baseline=-0.4ex]{
+    \fill[alertred!70,draw=alertred]
+      (0,0) rectangle (0.38,0.14);
+  }\enskip CPPO $N{=}6$
+};
+
+\end{tikzpicture}}
+\vspace{-4pt}
+\caption{Final discovery after the 2\,M-step training budget for 
+$N{=}3$ and $N{=}6$. Harsh and extreme LTE conditions remain 
+undiscoverable for both fleet sizes.}
+\label{fig:discover_bar}
+\end{figure}
+
+Sec.~\ref{sec:divergence} explains why: $\eta_{\rm conf}$ drives
+$p_{\rm tp}$ below the confirmation threshold regardless of flight time.
+
+
+
+%----------------------------------------------------------------------
+\subsection{What the Agent Actually Learns Under Ideal LTE}
+\label{sec:behavior_evolution}
+%----------------------------------------------------------------------
+
+Fig.~\ref{fig:flightpath_4plot} shows flight-path evolution under ideal
+LTE, defining the target behaviour that radio degradation prevents.
+Drones start at the FOB ($\blacksquare$, centre); the prior centres on the
+LKP ($\blacklozenge$, SE corner), but the victim ($\bigstar$) spawns in
+the NW corner---the controller must unlearn the SE bias. Early training crowds
+the SE quadrant; by convergence $N{=}6$ fans out uniformly (92\% discovery,
+90.3\% coverage, $+4.7\%$ over lawnmower) and $N{=}3$
+reaches 86\% / 75.8\% ($+11.6\%$ over lawnmower). The margin is wider
+for $N{=}3$ because a systematic lawnmower sweep wastes more effort
+when only 3 drones are available.
+
+
+\begin{figure*}[!t]\centering
+\input{flightpaths_fig_4plot.tex}
+\end{figure*}
+
+
+\subsection{Radio is the Only Variable}
+\label{sec:divergence}
+\label{sec:invariance}
+Table~\ref{tab:invariance} holds all non-radio variables (sensor type,
+battery, terrain, starting position, victim location, and training seed)
+fixed across tiers, so every performance change traces solely to the
+channel. Battery level (${\sim}0.51$), swap count, and flight time remain
+nearly constant; even at harsh LTE the $N{=}6$ fleet flies at $9.3$\,m/s
+yet finds zero victims, ruling out speed. Only $\bar\eta_{\rm conf}$ and
+discovery co-move with the tier: through Eqs.~\eqref{eq:tp}--\eqref{eq:bayes},
+$\eta_{\rm conf}$ drives $p_{\rm tp}$ to its $0.01$ floor at extreme LTE
+regardless of sensor quality, and the lawnmower's $\sigma{=}0$ coverage
+(Sec.~\ref{sec:lawnmower}) confirms flight geometry is radio-independent
+in both controllers.
+
+\begin{table}[!htb]\centering\small
+\caption{Flight/energy/channel invariants ($\bar z$: mean
+altitude, $f_{120}$: fraction of steps at 120\,m max altitude,
+$\bar b$: mean battery fraction at episode end). Only
+$\bar\eta_{\rm conf}$ and discovery move with the LTE cliff;
+all other quantities are channel-invariant.}
+\label{tab:invariance}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{l|cc|cc|cc|cc|cc|cc|cc}
+\toprule
+\rowcolor{gray!15}
+\textbf{LTE} & \multicolumn{2}{c}{$\bar z$ (m)} &
+    \multicolumn{2}{c}{$f_{120}$} &
+    \multicolumn{2}{c}{$\bar v$ (m/s)} &
+    \multicolumn{2}{c}{$\bar b$} &
+    \multicolumn{2}{c}{swaps/run} &
+    \multicolumn{2}{c}{$\bar\eta_{\rm conf}$} &
+    \multicolumn{2}{c}{disc (\%)} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+\cmidrule(lr){8-9} \cmidrule(lr){10-11}
+\cmidrule(lr){12-13} \cmidrule(lr){14-15}
+& \textbf{N=3} & \textbf{N=6} & \textbf{N=3} & \textbf{N=6} &
+    \textbf{N=3} & \textbf{N=6} & \textbf{N=3} & \textbf{N=6} &
+    \textbf{N=3} & \textbf{N=6} & \textbf{N=3} & \textbf{N=6} &
+    \textbf{N=3} & \textbf{N=6} \\
+\midrule
+ideal   & 120 & 120 & 1.00 & 1.00 & 12.7 & 10.4 & 0.51 &
+    0.51 & 8   & 15  & 0.860 & 0.884 & \textbf{86} & \textbf{92} \\
+mild    & 120 & 120 & 1.00 & 1.00 & 13.4 & 11.1 & 0.52 &
+    0.51 & 8   & 16  & 0.600 & 0.285 & \textbf{67} & \textbf{83} \\
+harsh   & 120 & 120 & 1.00 & 1.00 & 5.1  & 9.3  & 0.51 &
+    0.50 & 6   & 13  & 0.041 & 0.014 & \textbf{0}  & \textbf{0} \\
+\bottomrule
+\end{tabular}}
+\vspace{-2pt}
+\end{table}
+
+
+The staggered launch (Eq.~\eqref{eq:stagger}) achieves its target: $N{=}6$
+averages 5.84 active drones (97\%) with zero dead-battery events; $N{=}3$
+yields 6--8 swaps per mission. Removing the stagger collapses fleet
+availability to 3.8 drones at $N{=}6$, causes 3.2 dead-battery events
+per run, and costs 8\% of discovery even under ideal LTE---confirming the
+design value of asymmetric battery initialisation.
+
+%----------------------------------------------------------------------
+\subsection{Link Quality Controls Discovery: Admission Rule}
+\label{sec:smokinggun}
+\label{sec:scatter}
+\label{sec:sigmoid}
+%----------------------------------------------------------------------
+
+Fig.~\ref{fig:sigmoid} fits all 66 runs to a logistic:
+$\hat D(\eta){=}\frac{D_{\max}}{1+\exp(-k(\eta{-}\eta_{1/2}))}$,
+giving $D_{\max}{=}0.93$, $\eta_{1/2}{=}0.37$, $k{=}6.8$, $R^2{=}0.96$.
+Every run with $\bar\eta_{\rm conf}{<}0.05$ finds zero victims (logistic
+lower saturation; grey strip in Fig.~\ref{fig:sigmoid}).
+Coverage alone misleads: harsh/extreme reach
+$48$--$95\%$ area coverage yet zero discovery
+($r(\eta_{\rm conf},\text{cov.}){=}{+}0.41$ vs.\
+$r(\text{SINR},\text{disc.}){=}{+}0.91$), and no single-axis 3GPP
+metric identifies the regime. A scenario is \emph{learnable} if final
+discovery exceeds 1\%; the admission rule is
+$\textsc{Admit}\;\Longleftrightarrow\;\bar\eta_{\rm conf}\;\ge\;%
+\eta^{\star}{=}0.05$\refstepcounter{equation}\label{eq:admit}%
+\,(\theequation),
+where $\bar\eta_{\rm conf}$ is obtained from a 60-second pre-flight test.
+
+\begin{figure}[b]\centering
+\resizebox{0.95\columnwidth}{!}{%
+\begin{tikzpicture}
+\begin{axis}[width=0.55\textwidth,height=4.5cm,
+    xmin=0,xmax=1,ymin=-3,ymax=105,
+    xlabel={Communication quality scalar $\bar\eta_{\rm conf}$},
+    ylabel={Discovery (\%)},
+    tick label style={font=\tiny},
+    xlabel style={font=\scriptsize},
+    ylabel style={font=\scriptsize},
+    grid=both,grid style={gray!15},
+    legend style={at={(0.98,0.02)},anchor=south east,font=\tiny,draw=gray!40}]
+% Shaded region for the cliff (η < 0.05)
+\fill[gray!20,draw=none] (axis cs:0,0) rectangle (axis cs:0.05,105);
+% data points: N=3 (circles) and N=6 (triangles)
+\addplot[only marks,mark=*,mark size=1.4pt,lteblue] coordinates {
+    (0.860,86)(0.600,67)(0.14,28)(0.041,0)(0.88,92)(0.94,80)};
+\addplot[only marks,mark=triangle*,mark size=1.6pt,warnorange] coordinates {
+    (0.884,92)(0.285,83)(0.14,15)(0.014,0)(0.91,94)(0.92,100)};
+\addplot[alertred,thick,samples=120,domain=0:1]{93/(1+exp(-6.8*(x-0.37)))};
+% Add legend entries manually
+\addlegendentry{$N=3$ averages}
+\addlegendentry{$N=6$ averages}
+\addlegendentry{logistic fit}
+% Gray rectangle as legend entry for "no discovery"
+\addlegendimage{area legend, fill=gray!20, draw=none}
+\addlegendentry{no discovery ($\eta_{\rm conf}<0.05$)}
+\draw[gray!50,dashed](axis cs:0.37,-3)--(axis cs:0.37,105);
+\node[font=\tiny,gray!70] at (axis cs:0.46,30) {$\eta_{1/2}{=}0.37$};
+\end{axis}
+\end{tikzpicture}}
+\vspace{-3pt}
+\caption{Logistic fit: discovery vs.\ $\bar\eta_{\rm conf}$;
+$\eta_{1/2}{=}0.37$, $k{=}6.8$, $R^2{=}0.96$. Grey strip
+($\eta_{\rm conf}{<}0.05$): every run in this region finds
+exactly zero victims.}
+\label{fig:sigmoid}
+\end{figure}
+
+
+The rule achieves perfect classification on all 66 scenarios
+(42\,TP, 24\,TN; F1\,=\,1.00, 95\%\,CI:\,[0.96,\,1.00]).
+Every single 3GPP metric used alone
+(SINR$>{10}$\,dB, BLER$<{15\%}$, RTT$<{120}$\,ms, PDR$>{0.90}$)
+and the combined TS\,23.501 AND-rule each produce 12 false positives
+(F1\,=\,0.88, accuracy\,=\,0.82). Goodput$>{5}$\,Mbps alone is the
+weakest (18 false positives, F1\,=\,0.82). For example, SINR$>{10}$\,dB
+admits the harsh case ($N{=}3$, SINR\,=\,14.6\,dB) that never learns;
+RTT$<{120}$\,ms admits a high-latency run that fails; BLER$<{15\%}$
+admits runs with few errors but starving goodput.
+
+\textbf{Robustness.} The rule works for all six mobility profiles:
+every run with $\bar\eta_{\rm conf}{<}0.05$ finds zero victims, and
+all 18 ideal-tier runs ($\bar\eta_{\rm conf}{>}0.85$) are admitted.
+
+\subsubsection*{Held-Out Validation}\label{sec:holdout}
+Two tests confirm the rule generalises. First, remove one channel tier
+at a time, re-fit the threshold: it stays in $[0.04,0.06]$ and still
+gets F1\,=\,1.00 on the hidden tier. Second, remove one mobility
+profile at a time: same result. Across all 11 folds, zero errors.
+Even changing the weights in Eq.~\eqref{eq:eta} by $\pm10\%$ causes
+no misclassifications.
+
+
+\subsubsection*{Reward-Channel SNR: First-Principles Cliff
+Predictor}\label{sec:snr}
+The PPO learning signal relies heavily on the victim-found reward, $\tilde D_t$.
+From Eq.~\eqref{eq:tp}, the average $\tilde D_t$ grows with $\eta_{\rm conf}$,
+and its noise roughly equals $p_{\rm tp}$. Some steps are frozen (ZOH) and
+give no learning, so only $M_{\rm eff}{=}M(1{-}\bar L_{\rm zoh}/L_{\rm dec})$
+steps count. The gradient's signal-to-noise ratio is
+$\mathrm{SNR}(\hat g){=}\kappa\sqrt{M_{\rm eff}\,\eta_{\rm conf}}$%
+\refstepcounter{equation}\label{eq:snr}\,(\theequation),
+where $\kappa{\in}(0,1]$ normalises reward signal strength.
+SNR${<}1$ (noise exceeds signal; updates become a random walk) gives
+$\eta^{\rm cliff}{\approx}1/(\kappa^2 M_{\rm eff})$. For medium LTE,
+$M_{\rm eff}{\approx}1900$, $\kappa{\in}[0.1,1]$: cliff between
+$0.0005$ and $0.05$. This matches
+the measured $\eta^\star{=}0.05$ (when $\kappa{=}0.1$). Doubling the
+rollout length only raises SNR by $\sqrt{2}$, so longer training cannot
+fix the problem---exactly what is observed in Sec.~\ref{sec:learn}.
+
+\textbf{Why this rule beats per-axis QoS.} Standard QoS checks each
+metric separately; a link can pass every test and still corrupt the RL
+reward. Eq.~\eqref{eq:eta} multiplies all four---one bad metric pulls
+the whole score down. At extreme LTE, 184\,ms RTT (delay factor
+${\to}0.29$) alone drops $\eta_{\rm conf}$ below 0.05 with no packet
+loss. In rural fading all four degrade together (Table~\ref{tab:lte}),
+so per-axis thresholds and TS\,23.501 both miss the cliff. The product
+mirrors how the channel enters reward (Eq.~\eqref{eq:tp}).
+For the radio hard limit: each cell gets $M{=}\lfloor T_{\max}N/625\rfloor$
+overflights ($M{=}17$ at $N{=}3$); raising $B_0{=}0.10$ to $0.5$ needs
+$k^\star{\ge}4$ confirmed detections (odds ratio $9\times$ at
+$p_{\rm tp}/p_{\rm fp}{=}1.90$), giving
+$p_{\rm confirm}(\eta){=}1{-}F_{\rm Bin}(k^\star{-}1;\,M,\,%
+p_{\rm tp})$\refstepcounter{equation}\label{eq:bound}%
+\,(\theequation);
+at $\eta_{\rm conf}{=}0.04$, $p_{\rm confirm}{<}0.004$ for $M{=}17$:
+fewer than 0.4\% of cells confirm regardless of policy.
+
+%==============================================================================
+\section{Discussion}
+\label{sec:discussion}
+%==============================================================================
+
+
+\textbf{Two failure modes, not one.} The \emph{radio hard limit}
+(harsh/extreme, $p_{\rm tp}^{\rm e2e}{\le}0.014$) blocks all policies
+equally; the \emph{learnability deficit} (mild/medium,
+$\Delta C{=}{-}4.5$ to $-12\%$) is a pure training problem (lawnmower
+coverage is unchanged). Different remedies apply: radio upgrade or mission
+abort for the hard limit; curriculum scheduling or reward
+shaping~\cite{andrychowicz2021what} for the deficit. Eq.~\eqref{eq:snr}
+generalises to any RL algorithm---only $\kappa$ changes.
+
+\textbf{NACB as a transferable method.} NACB runs the same
+channel-connected testbed with a non-learning controller of equal
+capability. This is not specific to SAR: any RL system whose training
+signal travels over a wireless link---industrial control, vehicle
+platooning, smart-grid frequency response---can use NACB to separate radio
+failure from algorithm failure, and is recommended as a standard evaluation
+step.
+
+\textbf{Coverage alone misleads} (Sec.~\ref{sec:scatter}): it hides
+both the hard limit (48--95\% covered yet zero found at harsh/extreme)
+and the mid-tier gap (medium, $N{=}3$: CPPO $52\%$ vs.\ lawnmower
+$64\%$). Studies reporting only coverage~\cite{mou2021coverage,liu2024multiuav}
+miss radio-induced failures visible only with a non-RL comparison.
+
+\textbf{The gate multiplies; per-axis QoS does not.} In rural fading all
+four metrics deteriorate together; a link passing any single check or the
+TS\,23.501 AND-rule can still fall below the cliff
+(Sec.~\ref{sec:smokinggun}). Staggered launch (Eq.~\eqref{eq:stagger})
+sustains ${\ge}5/6$ of the fleet airborne; removing it costs 8\%
+discovery even on ideal LTE.
+
+\textbf{Limitations and future work.}
+The 5\,km arena and 60-minute episodes cover only rural macro-LTE;
+$\kappa$'s tight bound across RL algorithms remains open. Direct
+paths forward: $\eta_{\rm conf}$-curriculum scheduling, HARQ-aware 5G
+URLLC admission, and information-gain reward shaping. Validation on
+live LTE or open-RAN traces would confirm cross-RAT generality.
+
+\textbf{Reproducibility.} The ns-3 LENA configuration,
+PPO training scripts, Godot environment, and all per-scenario
+result logs are archived at \url{https://github.com/Nakok/Search-and-Rescue}.
+
+\vspace{-3pt}
+\section{Conclusion}
+LTE impairments impose two distinct failure modes on RL-controlled swarms:
+a \emph{radio hard limit} (harsh/extreme; $p_{\rm tp}^{\rm e2e}{\le}0.014$)
+that blocks all controllers equally, and an \emph{RL learnability deficit}
+(mild/medium) where CPPO falls $4.5$--$12\%$ below the lawnmower because
+the reward signal is too sparse to train on. Separating the two requires
+running a non-learning controller on the same channel---the NACB
+methodology, which transfers to any wireless RL system.
+A composite link scalar $\bar\eta_{\rm conf}{\ge}0.05$ classifies all
+66 scenarios correctly (F1\,=\,1.00), beating every 3GPP TS\,23.501
+check; first-principles SNR theory (Eq.~\eqref{eq:snr}) places the cliff
+at $\eta^\star{=}0.05$. The practical outcome is a pre-flight admission
+test: a 60-second $\bar\eta_{\rm conf}$ measurement decides whether to
+deploy CPPO, upgrade the radio, or abort.
+
+
+\balance
+{\let\oldfootnotesize\footnotesize%
+ \renewcommand{\footnotesize}{\fontsize{8pt}{9pt}\selectfont}%
+ \renewcommand{\IEEEbibitemsep}{0pt}%
+ \bibliographystyle{IEEEtran}%
+ \bibliography{wimob2026}%
+ \let\footnotesize\oldfootnotesize}
+
+\end{document}
+
