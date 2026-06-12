@@ -194,7 +194,8 @@ to radio impairments.
 DIAL~\cite{foerster2016dial}, IC3Net~\cite{singh2019ic3net},
 TarMAC~\cite{das2019tarmac}, and I-MAC~\cite{wang2020imac} learn
 selective message sharing but assume a reliable physical link. Radio-layer
-effects (BLER, HARQ delay, radio link failure (RLF)) corrupt the reward signal in a way no
+effects (BLER, HARQ delay, radio link failure (RLF)) corrupt 
+the reward signal in a way no
 learned protocol can avoid: this is the learnability cliff.
 
 \textbf{Multi-UAV RL.} Deep RL for multi-drone
@@ -207,7 +208,7 @@ do not connect it to RL training outcomes.
 \textbf{Network-aware RL.} Channel-aware reward design~\cite{lin2018sky}
 and comprehensive UAV network characterization~\cite{wu2021comprehensive} exist but
 neither links per-tier statistics to RL training outcomes.
-Odero et al.~\cite{odero2026rrl} show 6\% packet loss cuts single-drone
+Odero \textit{et al.}~\cite{odero2026rrl} show 6\% packet loss cuts single-drone
 PPO success by 66\%, but used an artificial channel, one drone,
 and no non-RL baseline.
 
@@ -276,7 +277,7 @@ The $\eta_{\rm conf}$ column uses Eq.~\eqref{eq:eta}}
     \textbf{SINR} & \textbf{BLER} & \textbf{$\eta_{\rm conf}$}\\
 \rowcolor{gray!15} & (\%) & (ms) & (Mbps) & & (dB) & (dB) &
     (\%) & (\%)\\\midrule
-ideal    & 0  & 0   & 100 & 2.0 & 0   & 34.9  & 0.10 & 87.9\\\
+ideal    & 0  & 0   & 100 & 2.0 & 0   & 34.9  & 0.10 & 87.9\\
 mild     & 3  & 64  & 15  & 2.4 & 3   & 23.0  & 3.96 & 38.0\\
 medium   & 7  & 94  & 10  & 2.9 & 5   & 14.7  & 10.7 & 11.0\\
 harsh    & 15 & 134 & 5   & 3.4 & 8   & ~7.1  & 22.9 & ~2.0\\
@@ -288,26 +289,28 @@ extreme  & 25 & 184 & 3   & 4.0 & 12  & $-$6.6 & 43.7 & ${<}1$\\
 \subsection{ns-3 LENA Simulator Validation}
 \label{sec:validation}
 The model runs in ns-3.40 with LENA~\cite{ns3lena2011} (PHY/MAC, RLC, PDCP,
-proportional-fair scheduling, hybrid automatic repeat request (HARQ), RLF). Thirty 60-second calibration
+proportional-fair scheduling, hybrid automatic repeat request (HARQ), RLF). 
+Thirty 60-second calibration
 runs per tier (3 user equipment (UE) nodes/cell) are compared
-against 3GPP TR\,36.777 rural
+against rural
 air-to-ground measurements~\cite{lin2018sky} and published
 UAV channel models~\cite{azari2018cellular}
 (Table~\ref{tab:validation}). The simulator matches SINR, BLER, and RTT
 to within 1.6\,dB, 1.7\%, and 9\,ms, confirming it as a reliable
 stand-in for rural LTE evaluations.
 
+
 \begin{table}[!htb]\centering\small
 \caption{ns-3 LENA vs. published LTE reference data
-from~\cite{lin2018sky,azari2018cellular}:
-simulation mean vs. published mean}
+~(\cite{lin2018sky,azari2018cellular}):
+simulation vs. measured mean}
 \label{tab:validation}
 \resizebox{\columnwidth}{!}{%
 \begin{tabular}{l|ccc|ccc|ccc}\toprule
 \rowcolor{gray!15} & \multicolumn{3}{c|}{SINR (dB)} &
     \multicolumn{3}{c|}{BLER (\%)} & \multicolumn{3}{c}{RTT (ms)}\\
-\rowcolor{gray!15}\textbf{Tier} & Sim & Meas & $\Delta$ &
-    Sim & Meas & $\Delta$ & Sim & Meas & $\Delta$\\\midrule
+\rowcolor{gray!15}\textbf{Tier} & Sim & measured & $\Delta$ &
+    Sim & measured & $\Delta$ & Sim & measured & $\Delta$\\\midrule
 ideal   & 34.9 & 33.8 & 1.1 & 0.10 & 0.20 & 0.1 & ~0  & ~0  & ~0\\
 mild    & 23.0 & 22.1 & 0.9 & 3.96 & 4.30 & 0.3 & ~64 & ~71 & ~7\\
 medium  & 14.7 & 13.4 & 1.3 & 10.7 & 9.0  & 1.7 & ~94 & 102 & ~8\\
@@ -353,6 +356,7 @@ After each overflight the map updates via Bayes' rule
 $\sigma_{\rm mob}{=}\bar v\Delta t_{\rm dec}$ ($\bar v{\in}[0,3]$\,m/s) 
 per step. A cell is \emph{confirmed} when its belief exceeds 0.5. 
 Detection probability links the sensor to the radio:
+\vspace{-\baselineskip}
 
 \begin{equation}
 \label{eq:tp}
@@ -363,32 +367,26 @@ p_{\rm tp} = \mathrm{clip}\bigl(0.99\,%
 where $s_{\rm mode}\!\in\![0.29,0.97]$ is the sensor detection rate
 (optical 0.29--0.97, thermal 0.97--0.99), $f_c$ is
 canopy cover fraction, and $\eta_{\rm conf}$ is the LTE quality score
-(Eq.~\eqref{eq:eta}). With false-alarm rate $p_{\rm fp}{=}0.02$, each cell belief updates by Bayes' rule:
+(Eq.~\eqref{eq:eta}). With false-alarm rate $p_{\rm fp}{=}0.02$, 
+each cell belief updates by Bayes' rule:
 \begin{equation}
 \label{eq:bayes}
 B_{t+1}=\frac{p\,B_t}{p\,B_t+q(1{-}B_t)},
 \end{equation}
-where $(p,q){=}(p_{\rm tp},p_{\rm fp})$ on detection, else $(1{-}p_{\rm tp},1{-}p_{\rm fp})$.
+where $(p,q){=}(p_{\rm tp},p_{\rm fp})$ on detection, 
+else $(1{-}p_{\rm tp},1{-}p_{\rm fp})$.
 Altitude gives sensing radius
 $r_{\rm sense}{=}500z/120$\,m and a fixed 300\,m coverage footprint.
-Slope occlusion and a half-normal range curve make 120\,m most efficient,
-so the policy converges to
-$f_{120}{=}1.00$ under ideal LTE.
+Terrain blocking the line of sight (LoS) and a smooth drop in sensor sensitivity 
+with distance make 120\,m the most efficient altitude.
 
-\subsection{Battery Model and Staggered Hot-Swap}
-\label{sec:battery}
-Each drone drains at a fixed plus speed-proportional rate, giving 1000\,s of
-usable flight (reserving 20\% for the return
-trip) and a 17.1-minute battery-swap cycle. To avoid all drones landing at
-the same time, initial battery levels are staggered:
+To prevent simultaneous landings, initial charge levels are staggered,
+keeping ${\ge}\tfrac{2}{3}$ ($N{=}3$) or ${\ge}\tfrac{5}{6}$ ($N{=}6$) drones
+airborne throughout each mission:
 \begin{equation}
-b^0_i=\mathrm{clip}(1-i\cdot 0.80/N,0.05,1),\quad i=0,\dots,N{-}1,
+b^0_i=\mathrm{clip}(1-i\cdot 0.80/N,0.05,1),\quad i=0,\dots,N{-}1.
 \label{eq:stagger}
 \end{equation}
-so at least $\frac{2}{3}$ of drones are airborne at $N{=}3$ and at least 
-$\frac{5}{6}$ at $N{=}6$.
-
-
 
 \subsection{CPPO Swarm Controller}
 \label{sec:policy}
@@ -399,9 +397,14 @@ PPO~\cite{schulman2017ppo} trains a $2{\times}256$ MLP with
 GAE~\cite{schulman2016gae}; because every reward signal traverses the
 same impaired LTE link, the policy must learn to coordinate effectively
 despite corrupted and delayed feedback.
-Reward $r_t{=}200\tilde D_t{+}3\Delta C_t{+}8\Delta I_t{-}\text{penalties}$
-($\tilde D_t$: $p_{\rm tp}$-weighted detection; $\Delta C_t$: new cells;
-$\Delta I_t$: belief update; penalties: 8/dead drone, 200/lost victim, 0.004/step).
+The reward drives three complementary objectives: detection ($200\tilde D_t$),
+where $\tilde D_t$ is weighted by $p_{\rm tp}$ so channel impairments
+directly attenuate the training signal; exploration ($3\Delta C_t$:
+newly visited cells, preventing redundant overflight); and information
+gain ($8\Delta I_t$: Bayesian belief updates even without confirmed
+detections). Penalties (8/dead drone, 200/lost victim, 0.004/step)
+discourage idle hovering:
+$r_t{=}200\tilde D_t{+}3\Delta C_t{+}8\Delta I_t{-}\text{penalties}$.
 
 %==============================================================================
 \section{Experimental Methodology}
