@@ -205,7 +205,7 @@ surveys~\cite{khawaja2019survey} characterise propagation but
 do not connect it to RL training outcomes.
 
 \textbf{Network-aware RL.} Channel-aware reward design~\cite{lin2018sky}
-and rural LTE delay measurements~\cite{wu2021comprehensive} exist but
+and comprehensive UAV network characterization~\cite{wu2021comprehensive} exist but
 neither links per-tier statistics to RL training outcomes.
 Odero et al.~\cite{odero2026rrl} show 6\% packet loss cuts single-drone
 PPO success by 66\%, but used an artificial channel, one drone,
@@ -291,16 +291,16 @@ The model runs in ns-3.40 with LENA~\cite{ns3lena2011} (PHY/MAC, RLC, PDCP,
 proportional-fair scheduling, hybrid automatic repeat request (HARQ), RLF). Thirty 60-second calibration
 runs per tier (3 user equipment (UE) nodes/cell) are compared
 against 3GPP TR\,36.777 rural
-air-to-ground measurements~\cite{lin2018sky} and real LTE
-drone tests~\cite{azari2018cellular}
+air-to-ground measurements~\cite{lin2018sky} and published
+UAV channel models~\cite{azari2018cellular}
 (Table~\ref{tab:validation}). The simulator matches SINR, BLER, and RTT
 to within 1.6\,dB, 1.7\%, and 9\,ms, confirming it as a reliable
 stand-in for rural LTE evaluations.
 
 \begin{table}[!htb]\centering\small
-\caption{ns-3 LENA vs. rural LTE drone data
-from~\cite{azari2018cellular,lin2018sky}:
-simulation mean vs. real-world mean}
+\caption{ns-3 LENA vs. published LTE reference data
+from~\cite{lin2018sky,azari2018cellular}:
+simulation mean vs. published mean}
 \label{tab:validation}
 \resizebox{\columnwidth}{!}{%
 \begin{tabular}{l|ccc|ccc|ccc}\toprule
