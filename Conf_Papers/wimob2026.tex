@@ -149,7 +149,7 @@ the lawnmower even when packets still arrive.
 \begin{enumerate}\setlength\itemsep{1pt}
 
 \item \emph{Validated LTE testbed:} a four-component rural LTE model (path loss,
-      shadowing, HARQ, ZOH) in ns-3 LENA coupled to Godot~4, reporting joint
+      shadowing, BLER, ZOH) in ns-3 LENA coupled to Godot~4, reporting joint
       network statistics and RL outcomes (Sec.~\ref{sec:lte}--\ref{sec:system}).
 
 \item \emph{NACB:} runs a non-learning
@@ -223,27 +223,18 @@ partition is modelled. Two base stations (evolved NodeBs, eNBs;
 2.5\,km apart, 900\,MHz Band~20,
 10\,MHz / 50 resource blocks, 46\,dBm eNB / 23\,dBm drone transmit power,
 equal resource sharing) cover a 5\,km\,$\times$\,5\,km area, a typical
-rural SAR footprint. The network carries all flight commands from the
+rural SAR footprint~\cite{iamsar2022vol2}. The network carries all flight commands from the
 controller to the drones and all sensor readings back.
 Propagation follows a rural macro-cell model with distance-dependent
 path loss, log-normal shadowing, and small-scale fading. Uplink and
 downlink traffic share the available LTE resources, creating contention
 as swarm size increases and channel quality varies across the terrain.
-
-\subsection{Propagation, Fading, and HARQ Tiers}
-Signal strength falls with distance following a log-distance path loss
-law plus random location variation (shadowing):
-$L(d) = L_{\rm ref} + 10n\log_{10}(d/d_{\rm ref}) + X_\sigma$,
-$X_\sigma\!\sim\!\mathcal N(0,\sigma_{\rm sh}^2)$. Fast signal
-fluctuations drive the remaining
-signal-to-interference-plus-noise ratio (SINR) variation;
-hybrid automatic repeat request (HARQ) retransmissions and the
-resulting BLER are handled by the LENA MAC layer. Five channel tiers (one ideal reference plus four rural severities, independent of drone altitude) each set a
-path-loss exponent $(n,\sigma_{\rm sh})$ and per-tier packet-loss, delay,
-and bandwidth limits (Table~\ref{tab:lte}). The ideal tier is a clean
-reference; the four rural tiers (mild/medium/harsh/extreme) span the range
-of published real-world LTE drone measurements~\cite{
-azari2018cellular,lin2018sky}.
+Five channel tiers (one ideal reference plus four rural severities,
+independent of drone altitude) each set a path-loss exponent
+$(n,\sigma_{\rm sh})$ and per-tier packet-loss, delay, and bandwidth limits
+(Table~\ref{tab:lte}). The ideal tier is a clean reference; the four
+rural tiers (mild/medium/harsh/extreme) span the range of published
+real-world LTE drone measurements~\cite{azari2018cellular,lin2018sky}.
 
 \subsection{Communication-Quality Scalar}
 \label{sec:eta}
@@ -266,6 +257,10 @@ Here $S_t$ (SINR, dB), $\ell_t$ (BLER), $\tau_t$ (round-trip
 time, RTT, ms), and $T_t$
 (downlink Mbps, capped at $5N$) are the four axes; their product is
 ${\approx}87.9\%$ at the ideal tier (Table~\ref{tab:lte}).
+The clip bounds and scaling constants (34, 5, 260, $5N$) are fitted to
+the ns-3 measurements in Table~\ref{tab:lte}, so Eq.~\eqref{eq:eta} is
+an example combination suited to this deployment; other link types would
+require recalibration of these constants.
 ZOH holds the last command for the full 14-second step when a frame is
 lost. Because all four factors multiply, no single 3GPP metric reliably
 flags a bad channel (Sec.~\ref{sec:smokinggun}).
@@ -293,7 +288,7 @@ extreme  & 25 & 184 & 3   & 4.0 & 12  & $-$6.6 & 43.7 & ${<}1$\\
 \subsection{ns-3 LENA Simulator Validation}
 \label{sec:validation}
 The model runs in ns-3.40 with LENA~\cite{ns3lena2011} (PHY/MAC, RLC, PDCP,
-proportional-fair scheduling, HARQ, RLF). Thirty 60-second calibration
+proportional-fair scheduling, hybrid automatic repeat request (HARQ), RLF). Thirty 60-second calibration
 runs per tier (3 user equipment (UE) nodes/cell) are compared
 against 3GPP TR\,36.777 rural
 air-to-ground measurements~\cite{lin2018sky} and real LTE
@@ -332,7 +327,7 @@ Stable-Baselines3 (SB3)~\cite{raffin2021sb3} PPO trainer
 (Ray~\cite{moritz2018ray}) outputs joint actions
 $\mathbf{a}_t{=}\langle w^i_t,\alpha^i_t\rangle_{i=1}^N$,
 where $w^i_t{\in}\{0{\ldots}624\}$ is a grid cell
-and $\alpha^i_t{\in}\{0,1,2\}$ is altitude; commands travel over the LTE
+and $\alpha^i_t{\in}\{0,1,2\}$ encodes altitude ($z{\in}\{40,80,120\}$\,m); commands travel over the LTE
 downlink, sensor readings return on the uplink, and lost frames trigger ZOH
 replay. Godot~4 runs drone physics at 100\,Hz on a 5\,km$\times$5\,km
 arena (200\,m cells), with 60-minute episodes from a central
@@ -349,9 +344,10 @@ iamsar2022vol2,nasar2012field}: POA (Probability of Area) is the
 probability the victim lies within the searched region (covered grid
 fraction), and POD (Probability of Detection) is the per-overflight
 detection rate, scaled by altitude and LTE quality.
-The controller starts with a Gaussian belief map centred on the 
-victim's last known point (LKP) ($\sigma_{\rm LKP}{=}750$\,m, peak 0.10): 
-$B_0(c){=}0.10\exp(-d_c^2/2\sigma_{\rm LKP}^2)$. 
+The controller starts with a Gaussian belief map centred on the
+victim's a priori position (an initial estimate that may be imperfect
+regardless of movement; $\sigma_{\rm prior}{=}750$\,m, peak 0.10):
+$B_0(c){=}0.10\exp(-d_c^2/2\sigma_{\rm prior}^2)$. 
 After each overflight the map updates via Bayes' rule 
 (Eq.~\eqref{eq:bayes}); a moving victim spreads uncertainty by 
 $\sigma_{\rm mob}{=}\bar v\Delta t_{\rm dec}$ ($\bar v{\in}[0,3]$\,m/s) 
@@ -373,7 +369,7 @@ canopy cover fraction, and $\eta_{\rm conf}$ is the LTE quality score
 B_{t+1}=\frac{p\,B_t}{p\,B_t+q(1{-}B_t)},
 \end{equation}
 where $(p,q){=}(p_{\rm tp},p_{\rm fp})$ on detection, else $(1{-}p_{\rm tp},1{-}p_{\rm fp})$.
-Drone altitude $z{\in}\{40,80,120\}$\,m gives sensing radius
+Altitude gives sensing radius
 $r_{\rm sense}{=}500z/120$\,m and a fixed 300\,m coverage footprint.
 Slope occlusion and a half-normal range curve make 120\,m most efficient,
 so the policy converges to
@@ -399,9 +395,10 @@ $\frac{5}{6}$ at $N{=}6$.
 CPPO (centralized training and centralized execution, CTCE) uses a
 joint-action network observing all drones' positions, beliefs, and LTE
 telemetry, outputting a grid cell and altitude per drone every 14\,s.
-PPO~\cite{schulman2017ppo} on a $2{\times}256$ MLP:
-clip 0.2, GAE~\cite{schulman2016gae} $\lambda{=}0.95$, $\gamma{=}0.997$,
-Adam $3{\times}10^{-4}$, rollout 2048, mini-batch 64, 10 epochs/update.
+PPO~\cite{schulman2017ppo} trains a $2{\times}256$ MLP with
+GAE~\cite{schulman2016gae}; because every reward signal traverses the
+same impaired LTE link, the policy must learn to coordinate effectively
+despite corrupted and delayed feedback.
 Reward $r_t{=}200\tilde D_t{+}3\Delta C_t{+}8\Delta I_t{-}\text{penalties}$
 ($\tilde D_t$: $p_{\rm tp}$-weighted detection; $\Delta C_t$: new cells;
 $\Delta I_t$: belief update; penalties: 8/dead drone, 200/lost victim, 0.004/step).
@@ -428,7 +425,7 @@ Table~\ref{tab:mobility}. Each profile drives a different random process:
 \emph{straight\_line}: holds fixed compass bearing (0.6\,m/s);
 \emph{climbing}: ascends to nearest local high point on fBm
 elevation map (0.5\,m/s);
-\emph{retrace}: returns toward spawn cell $\mathbf{c}_{\rm LKP}$ (0.7\,m/s).
+\emph{retrace}: returns toward spawn cell $\mathbf{c}_{\rm prior}$ (0.7\,m/s).
 Each profile advances the victim $\bar v\Delta t_{\rm dec}$ per
 decision step; speed scales with time-of-day and slope, dropping
 80\% at night.
@@ -779,7 +776,7 @@ $p_{\rm tp}$ below the confirmation threshold regardless of flight time.
 Fig.~\ref{fig:flightpath_4plot} shows flight-path evolution under ideal
 LTE, defining the target behaviour that radio degradation prevents.
 Drones start at the FOB ($\blacksquare$, centre); the prior centres on the
-LKP ($\blacklozenge$, SE corner), but the victim ($\bigstar$) spawns in
+a priori position ($\blacklozenge$, SE corner), but the victim ($\bigstar$) spawns in
 the opposite NW corner, a deliberate worst case (placement is random across
 the 66-scenario suite) the controller must overcome. Early training crowds
 the SE quadrant; by convergence $N{=}6$ fans out uniformly (92\% discovery,
