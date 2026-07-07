@@ -212,23 +212,40 @@ class MavsdkBridge:
         # (no noise) until apply_domain_randomization() sets it per episode.
         self._gps_noise_std_m = 0.0
         self._noise_rng = np.random.default_rng()
-        # Opt-in, per-message MAVLink-derived telemetry log (position/
-        # velocity/battery from the odometry+battery subscriptions, plus
-        # connect/arm lifecycle events) -- off by default since it writes
-        # one line per received message and normal training doesn't need
-        # it; enabled via cfg["px4"]["detailed_logging"]=True for debugging/
-        # verification runs (see PX4GazeboDetectionEnv.__init__).
+        # MAVLink log split into two tiers (2026-07-06):
+        #   * COMMAND / lifecycle events (connect/arm/offboard/
+        #     position_setpoint_cmd/return_to_launch/arm_denied/telemetry_closed)
+        #     -- ALWAYS logged, no flag required: a permanent, modest-volume
+        #     audit trail of what this process actually commanded the vehicle.
+        #   * high-frequency inbound telemetry STREAMS (odometry/battery/
+        #     flight_mode -- hundreds of Hz, ~0.5M lines / ~75 MB per flight)
+        #     -- gated behind detailed_logging so they don't flush-per-message
+        #     into every worker's /tmp. See _log_mavlink()'s _FIREHOSE_EVENTS.
+        # The log file is therefore opened UNCONDITIONALLY now (best-effort: a
+        # failed open just disables logging, it never aborts a flight). Written
+        # to address.log_dir (per-instance /tmp dir), same file name as before.
+        self._detailed_mavlink = bool(detailed_logging)
         self._mavlink_log: Optional[Any] = None
-        if detailed_logging:
+        try:
             import os as _os
 
             _os.makedirs(address.log_dir, exist_ok=True)
             self._mavlink_log = open(
                 _os.path.join(address.log_dir, "mavlink_telemetry.jsonl"), "a", buffering=1
             )
+        except Exception as _log_exc:  # noqa: BLE001
+            print(f"[mavsdk] WARN: could not open MAVLink log: {_log_exc}", flush=True)
+            self._mavlink_log = None
+
+    # Inbound telemetry streams (hundreds of Hz each) -- only written when
+    # detailed_logging is on. Every OTHER event is a command/lifecycle event
+    # and is always logged.
+    _FIREHOSE_EVENTS = frozenset({"odometry", "battery", "flight_mode"})
 
     def _log_mavlink(self, event: str, **fields: Any) -> None:
         if self._mavlink_log is None:
+            return
+        if event in self._FIREHOSE_EVENTS and not self._detailed_mavlink:
             return
         import json as _json
 

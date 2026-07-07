@@ -13,17 +13,26 @@ COMMAND_DENIED. No live PX4 needed -- the async surfaces are mocked.
 from __future__ import annotations
 
 import asyncio
+import io
+import json
+import tempfile
 import time
+import types
 
 import pytest
 
 from px4.gazebo_env import MavsdkBridge
-from px4.launcher import InstanceAddress
+
+# The bridge now ALWAYS opens its command log (commands logged by default, no
+# flag), so tests point it at a throwaway dir instead of the real /tmp path.
+_TMP_LOGDIR = tempfile.mkdtemp(prefix="mavtest_")
 
 
 def make_bridge() -> MavsdkBridge:
-    # detailed_logging=False -> no file I/O; we never connect (mock the loops).
-    return MavsdkBridge(InstanceAddress(node_id="testnode", slot=0))
+    # Fake address -- never connects (loops/telemetry are mocked); only
+    # node_id/slot/log_dir are touched during construction.
+    addr = types.SimpleNamespace(node_id="testnode", slot=0, log_dir=_TMP_LOGDIR)
+    return MavsdkBridge(addr)  # type: ignore[arg-type]
 
 
 class _RpcClosed(Exception):
@@ -155,3 +164,40 @@ def test_arm_with_retry_raises_after_exhausting_attempts():
 
     with pytest.raises(RuntimeError):
         asyncio.run(b._arm_with_retry(_fake_system(behavior), attempts=3, delay_s=0.0))
+
+
+# ── command logging: on by default, telemetry firehose gated ─────────────
+
+def test_command_log_open_by_default_without_detailed_flag():
+    # The bridge opens its command log unconditionally now -- commands are
+    # recorded with NO --detailed-logging flag required.
+    b = make_bridge()  # detailed_logging defaults to False
+    assert b._mavlink_log is not None
+    assert b._detailed_mavlink is False
+
+
+def test_commands_always_logged_but_firehose_gated_when_not_detailed():
+    b = make_bridge()
+    b._mavlink_log.close()
+    b._mavlink_log = io.StringIO()   # capture instead of the temp file
+    b._detailed_mavlink = False       # i.e. no --detailed-logging
+    b._log_mavlink("armed")
+    b._log_mavlink("position_setpoint_cmd", world_north_m=62.5, alt_m=12.0)
+    b._log_mavlink("return_to_launch_cmd")
+    b._log_mavlink("odometry", x=1.0, y=2.0)           # firehose -> dropped
+    b._log_mavlink("battery", remaining_fraction=0.9)  # firehose -> dropped
+    b._log_mavlink("flight_mode", mode="OFFBOARD")     # firehose -> dropped
+    events = [json.loads(l)["event"] for l in b._mavlink_log.getvalue().splitlines()]
+    assert events == ["armed", "position_setpoint_cmd", "return_to_launch_cmd"]
+
+
+def test_firehose_logged_when_detailed():
+    b = make_bridge()
+    b._mavlink_log.close()
+    b._mavlink_log = io.StringIO()
+    b._detailed_mavlink = True         # full telemetry firehose on
+    b._log_mavlink("armed")
+    b._log_mavlink("odometry", x=1.0)
+    b._log_mavlink("battery", remaining_fraction=0.9)
+    events = [json.loads(l)["event"] for l in b._mavlink_log.getvalue().splitlines()]
+    assert events == ["armed", "odometry", "battery"]
