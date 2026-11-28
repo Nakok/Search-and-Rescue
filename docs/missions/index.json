@@ -1,0 +1,29 @@
+{
+  "missions": [
+    {
+      "file": "ep09_cppo_ideal.json",
+      "title": "Incident A: CPPO (learned policy)",
+      "subtitle": "Ideal link. Heads for the high-probability blocks first and finds the person at 22:00."
+    },
+    {
+      "file": "ep09_lawnmower_ideal.json",
+      "title": "Incident A: lawnmower baseline",
+      "subtitle": "Same incident, same drones, same battery rules. Sweeps fixed bands and does not reach the person in 80 min."
+    },
+    {
+      "file": "ep06_cppo_ideal.json",
+      "title": "Incident B: CPPO (learned policy)",
+      "subtitle": "Ideal link. Finds the person at 35:49. In this incident the fixed sweep is faster."
+    },
+    {
+      "file": "ep06_lawnmower_ideal.json",
+      "title": "Incident B: lawnmower baseline",
+      "subtitle": "Its first band passes over the person: found at 07:49."
+    },
+    {
+      "file": "ep09_cppo_harsh.json",
+      "title": "Incident A: CPPO over harsh LTE",
+      "subtitle": "A congested, weak-signal network: only 59 % of camera frames reach the ground station. Found at 39:35."
+    }
+  ]
+}

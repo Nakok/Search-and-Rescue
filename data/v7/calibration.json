@@ -1,0 +1,352 @@
+{
+ "made": "2026-11-26 15:48:44",
+ "binary_sha256": "ad1996965fa8876e6ef0f2c3a0b79bebfeee8883f3810442eafc2580471cc54e",
+ "source_sha256": "42cbfb3dd70c0dfcc419a05435606681bf879d666b8762b2da43d6bb8e20f038",
+ "fading_sha256": "ca78c50c4299993533c760f6a054acb99cd6fac7b6dab46a601e63a58c7bad88",
+ "ns3": "3.41",
+ "fleet": 6,
+ "runs": 3,
+ "seconds": 600,
+ "grid_source": {
+  "file": "data/v7/calibration_pass1.json",
+  "sha256": "185ecf82225264b832aea192858089caedc334c170ca6c5d26dbd8dc002df077"
+ },
+ "defaults": {
+  "alpha": 1.0,
+  "bg_ues": 6,
+  "ctrl_error": false,
+  "duration_s": 600.0,
+  "fps": 1.0,
+  "interferers": 80,
+  "mission_items": 10,
+  "mission_probe_hz": 1,
+  "mission_retries": 5,
+  "mission_retry_s": 0.25,
+  "mission_wait_s": 1.5,
+  "n_ues": 6,
+  "nb_dl_load": 0.4,
+  "nb_ul_load": 0.4,
+  "neighbours": "waveform",
+  "ns3": "3.41",
+  "p0": -85.0,
+  "pacing": true,
+  "rlc_kb": 300,
+  "seed": 3,
+  "sites": 12,
+  "telem_hz": 5,
+  "transport": "adaptive"
+ },
+ "grid": {
+  "lte_mild": [
+   [
+    0,
+    22.963932037353516
+   ],
+   [
+    2,
+    24.900231679280598
+   ],
+   [
+    4,
+    21.73135503133138
+   ],
+   [
+    6,
+    20.88687578837077
+   ],
+   [
+    8,
+    19.203579584757488
+   ]
+  ],
+  "lte_medium": [
+   [
+    8,
+    18.938311258951824
+   ],
+   [
+    10,
+    17.959901809692383
+   ],
+   [
+    12,
+    15.30782667795817
+   ],
+   [
+    14,
+    12.381211280822754
+   ],
+   [
+    16,
+    12.414204915364584
+   ]
+  ],
+  "lte_harsh": [
+   [
+    16,
+    12.996305147806803
+   ],
+   [
+    19,
+    8.432526270548502
+   ],
+   [
+    22,
+    6.090285301208496
+   ],
+   [
+    25,
+    2.6159886519114175
+   ],
+   [
+    28,
+    -0.068816343943278
+   ]
+  ],
+  "lte_extreme": [
+   [
+    32,
+    -3.378852049509684
+   ],
+   [
+    35,
+    -6.552223205566406
+   ],
+   [
+    38,
+    -9.592443466186523
+   ],
+   [
+    41,
+    -12.697126388549805
+   ],
+   [
+    44,
+    -16.957590103149414
+   ]
+  ]
+ },
+ "tiers": {
+  "lte_mild": {
+   "excess_db": 2.16,
+   "target_sinr_db": 23.0,
+   "paper2_rtt_ms": 64.0,
+   "achieved": {
+    "6": {
+     "ul_sinr_db": 23.05887794494629,
+     "dl_sinr_db": 19.020519256591797,
+     "goodput_kbps": 1535.4305419921875,
+     "frames_per_s": 0.7903954802259887,
+     "frame_decoded": 0.7903954802259887,
+     "frame_lost": 0.039736346516007534,
+     "frame_skipped": 0.16986817325800377,
+     "frame_latency_med_s": 0.2931976318359375,
+     "frame_latency_p90_s": 1.079243469238281,
+     "telem_delivery": 0.9925612052730696,
+     "telem_delay_med_ms": 27.596548080444336,
+     "telem_delay_p90_ms": 73.59654998779297,
+     "mission_ok_retries": 0.9955938697318008,
+     "mission_ok_no_retries": 0.8795019157088122,
+     "mission_upload_med_s": 0.6372705993652343,
+     "mission_upload_p90_s": 1.069500634765625,
+     "heartbeat_delivery": 0.987005649717514,
+     "handovers_per_drone_min": 1.9604519774011298,
+     "rlf_per_drone_hour": 6.101694915254237
+    },
+    "3": {
+     "ul_sinr_db": 24.13666343688965,
+     "dl_sinr_db": 25.415868759155273,
+     "goodput_kbps": 1670.22265625,
+     "frames_per_s": 0.8930320150659133,
+     "frame_decoded": 0.8930320150659133,
+     "frame_lost": 0.021092278719397364,
+     "frame_skipped": 0.08587570621468926,
+     "frame_latency_med_s": 0.1646728515625,
+     "frame_latency_p90_s": 0.6731910705566412,
+     "telem_delivery": 0.995367231638418,
+     "telem_delay_med_ms": 27.265012741088867,
+     "telem_delay_p90_ms": 49.63579788208009,
+     "mission_ok_retries": 0.9996168582375479,
+     "mission_ok_no_retries": 0.9367816091954023,
+     "mission_upload_med_s": 0.6202630615234375,
+     "mission_upload_p90_s": 0.8955963745117187,
+     "heartbeat_delivery": 0.9937853107344633,
+     "handovers_per_drone_min": 1.3898305084745763,
+     "rlf_per_drone_hour": 2.711864406779661
+    }
+   }
+  },
+  "lte_medium": {
+   "excess_db": 11.43,
+   "target_sinr_db": 14.7,
+   "paper2_rtt_ms": 94.0,
+   "achieved": {
+    "6": {
+     "ul_sinr_db": 15.718472480773926,
+     "dl_sinr_db": 18.957216262817383,
+     "goodput_kbps": 1376.9608154296875,
+     "frames_per_s": 0.7046139359698682,
+     "frame_decoded": 0.7046139359698682,
+     "frame_lost": 0.02806026365348399,
+     "frame_skipped": 0.2673258003766478,
+     "frame_latency_med_s": 0.53857421875,
+     "frame_latency_p90_s": 1.42564697265625,
+     "telem_delivery": 0.9951600753295669,
+     "telem_delay_med_ms": 28.263214111328125,
+     "telem_delay_p90_ms": 105.26465454101563,
+     "mission_ok_retries": 0.9977011494252874,
+     "mission_ok_no_retries": 0.9130268199233716,
+     "mission_upload_med_s": 0.6742630615234375,
+     "mission_upload_p90_s": 1.1532639770507813,
+     "heartbeat_delivery": 0.9879472693032015,
+     "handovers_per_drone_min": 1.8813559322033897,
+     "rlf_per_drone_hour": 5.762711864406779
+    },
+    "3": {
+     "ul_sinr_db": 16.2939510345459,
+     "dl_sinr_db": 23.6983585357666,
+     "goodput_kbps": 1485.45849609375,
+     "frames_per_s": 0.7563088512241055,
+     "frame_decoded": 0.7563088512241055,
+     "frame_lost": 0.03239171374764595,
+     "frame_skipped": 0.21129943502824858,
+     "frame_latency_med_s": 0.34606170654296875,
+     "frame_latency_p90_s": 1.3179931640625,
+     "telem_delivery": 0.9957062146892656,
+     "telem_delay_med_ms": 27.596548080444336,
+     "telem_delay_p90_ms": 81.27723693847656,
+     "mission_ok_retries": 0.9990421455938697,
+     "mission_ok_no_retries": 0.9513409961685824,
+     "mission_upload_med_s": 0.6429297485351563,
+     "mission_upload_p90_s": 0.9324630493164063,
+     "heartbeat_delivery": 0.9954802259887007,
+     "handovers_per_drone_min": 1.502824858757062,
+     "rlf_per_drone_hour": 2.0338983050847457
+    }
+   },
+   "refit": {
+    "grid": [
+     [
+      8.0,
+      18.580970764160156
+     ],
+     [
+      9.5,
+      18.070720672607422
+     ],
+     [
+      11.0,
+      15.531834602355957
+     ],
+     [
+      12.75,
+      12.540226936340332
+     ]
+    ],
+    "fit": [
+     -1.3207358786145087,
+     29.801026992078086
+    ],
+    "made": "2026-11-26 17:32:14"
+   }
+  },
+  "lte_harsh": {
+   "excess_db": 20.98,
+   "target_sinr_db": 7.1,
+   "paper2_rtt_ms": 134.0,
+   "achieved": {
+    "6": {
+     "ul_sinr_db": 7.4339985847473145,
+     "dl_sinr_db": 12.658995628356934,
+     "goodput_kbps": 821.6401977539062,
+     "frames_per_s": 0.39670433145009415,
+     "frame_decoded": 0.39670433145009415,
+     "frame_lost": 0.0655367231638418,
+     "frame_skipped": 0.5377589453860641,
+     "frame_latency_med_s": 0.926605224609375,
+     "frame_latency_p90_s": 2.7766937255859387,
+     "telem_delivery": 0.9915065913370998,
+     "telem_delay_med_ms": 29.596548080444336,
+     "telem_delay_p90_ms": 170.93006286621093,
+     "mission_ok_retries": 0.9932950191570882,
+     "mission_ok_no_retries": 0.9159003831417625,
+     "mission_upload_med_s": 0.6869297485351562,
+     "mission_upload_p90_s": 1.4799756591796878,
+     "heartbeat_delivery": 0.9921845574387946,
+     "handovers_per_drone_min": 1.9548022598870056,
+     "rlf_per_drone_hour": 4.745762711864407
+    },
+    "3": {
+     "ul_sinr_db": 5.911329746246338,
+     "dl_sinr_db": 12.23694133758545,
+     "goodput_kbps": 781.1389770507812,
+     "frames_per_s": 0.35160075329566853,
+     "frame_decoded": 0.35160075329566853,
+     "frame_lost": 0.08493408662900188,
+     "frame_skipped": 0.5634651600753295,
+     "frame_latency_med_s": 0.8408966064453125,
+     "frame_latency_p90_s": 2.738922119140626,
+     "telem_delivery": 0.9898681732580038,
+     "telem_delay_med_ms": 29.61056900024414,
+     "telem_delay_p90_ms": 173.59654235839844,
+     "mission_ok_retries": 0.9940613026819923,
+     "mission_ok_no_retries": 0.9151340996168583,
+     "mission_upload_med_s": 0.705277099609375,
+     "mission_upload_p90_s": 1.5108630859374999,
+     "heartbeat_delivery": 0.9941619585687382,
+     "handovers_per_drone_min": 2.2598870056497176,
+     "rlf_per_drone_hour": 4.067796610169491
+    }
+   }
+  },
+  "lte_extreme": {
+   "excess_db": 35.09,
+   "target_sinr_db": -6.6,
+   "paper2_rtt_ms": 184.0,
+   "achieved": {
+    "6": {
+     "ul_sinr_db": -7.372779846191406,
+     "dl_sinr_db": 8.129415512084961,
+     "goodput_kbps": 26.07587242126465,
+     "frames_per_s": 0.004425612052730697,
+     "frame_decoded": 0.004425612052730697,
+     "frame_lost": 0.20009416195856874,
+     "frame_skipped": 0.7954802259887006,
+     "frame_latency_med_s": 1.793304443359375,
+     "frame_latency_p90_s": 4.17217788696289,
+     "telem_delivery": 0.3754990583804143,
+     "telem_delay_med_ms": 831.5965576171875,
+     "telem_delay_p90_ms": 23524.063671875017,
+     "mission_ok_retries": 0.17758620689655172,
+     "mission_ok_no_retries": 0.17567049808429117,
+     "mission_upload_med_s": 0.9290963745117188,
+     "mission_upload_p90_s": 2.5147296875,
+     "heartbeat_delivery": 0.9969868173258004,
+     "handovers_per_drone_min": 2.1977401129943503,
+     "rlf_per_drone_hour": 6.101694915254237
+    },
+    "3": {
+     "ul_sinr_db": -8.368399620056152,
+     "dl_sinr_db": 6.166726589202881,
+     "goodput_kbps": 17.911623001098633,
+     "frames_per_s": 0.0018832391713747645,
+     "frame_decoded": 0.0018832391713747645,
+     "frame_lost": 0.19868173258003766,
+     "frame_skipped": 0.7994350282485876,
+     "frame_latency_med_s": 3.2901039123535156,
+     "frame_latency_p90_s": 4.2853515625,
+     "telem_delivery": 0.3295668549905838,
+     "telem_delay_med_ms": 1039.4298706054688,
+     "telem_delay_p90_ms": 32176.464843750007,
+     "mission_ok_retries": 0.14655172413793105,
+     "mission_ok_no_retries": 0.14559386973180077,
+     "mission_upload_med_s": 0.9732630615234374,
+     "mission_upload_p90_s": 2.566796337890626,
+     "heartbeat_delivery": 0.9975517890772129,
+     "handovers_per_drone_min": 2.553672316384181,
+     "rlf_per_drone_hour": 8.135593220338983
+    }
+   }
+  }
+ }
+}

@@ -77,8 +77,14 @@ detector/models/fast/
 simulation/ns3/build/
 
 # Generated ns-3 channel banks + v7 run data (~620 MB) -- regenerable on the
-# cluster, too large for git
-/data/
+# cluster, too large for git. Kept: the small v7 calibration files the
+# environment reads (the ideal-link tier runs from a fresh clone with them).
+/data/*
+!/data/v7/
+/data/v7/*
+!/data/v7/detection_curve.json
+!/data/v7/calibration.json
+!/data/v7/frame_sizes.json
 
 # Thesis / papers and third-party documents -- kept out of the public repo
 Thesis/

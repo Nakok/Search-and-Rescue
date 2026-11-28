@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Drone swarm search and rescue: 3D mission replay</title>
+  <meta name="description" content="Interactive 3D replay of simulated multi-drone search-and-rescue missions: a learned (PPO) fleet controller versus a lawnmower sweep, over a simulated LTE network.">
+  <link rel="stylesheet" href="viewer/viewer.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="scene"></div>
+
+  <header id="top" class="panel">
+    <div class="brand">
+      <h1>Drone swarm search &amp; rescue</h1>
+      <p>3D replay of a simulated mission. <a href="https://github.com/Nakok/Search-and-Rescue">Source on GitHub</a></p>
+    </div>
+    <label class="mission-pick">
+      <span>Mission</span>
+      <select id="mission"></select>
+    </label>
+    <p id="mission-sub" class="sub"></p>
+    <button id="about-btn" class="ghost">What am I looking at?</button>
+  </header>
+
+  <section id="stats" class="panel">
+    <div><span class="k">Mission time</span><span id="s-time" class="v mono">00:00</span></div>
+    <div><span class="k">Area imaged</span><span id="s-cov" class="v mono">0.0 %</span></div>
+    <div><span class="k">Missing person</span><span id="s-found" class="v">searching</span></div>
+    <div><span class="k">Camera frames delivered</span><span id="s-frames" class="v mono">n/a</span></div>
+  </section>
+
+  <aside id="drones" class="panel"></aside>
+
+  <section id="log" class="panel">
+    <h2>Mission log</h2>
+    <ol id="log-list"></ol>
+  </section>
+
+  <footer id="controls" class="panel">
+    <div class="row">
+      <button id="play" class="primary" title="Play / pause (space)">Pause</button>
+      <div class="speeds" id="speeds"></div>
+      <span id="clock" class="mono">00:00 / 80:00</span>
+      <div class="spacer"></div>
+      <div class="cams">
+        <button data-cam="overview" title="O">Overview</button>
+        <button data-cam="base" title="B">Base</button>
+        <button data-cam="top" title="T">Top-down</button>
+        <span id="follow-buttons"></span>
+      </div>
+      <details id="layers">
+        <summary>Layers</summary>
+        <div id="layer-list"></div>
+      </details>
+    </div>
+    <div id="scrub">
+      <canvas id="scrub-canvas"></canvas>
+      <div id="playhead"></div>
+    </div>
+  </footer>
+
+  <div id="legend" class="panel"></div>
+
+  <div id="about" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="about-title">
+    <div class="modal-card">
+      <button class="close" id="about-close" aria-label="Close">&times;</button>
+      <h2 id="about-title">What am I looking at?</h2>
+      <p>A team searches a <b>3 x 3 km</b> area for a missing person, launching drones from a base at the
+        person's <b>last known position</b>. One ground computer runs the fleet controller and the person detector. The drones
+        send camera frames down over a <b>simulated LTE network</b> (ns-3) and receive their search assignments over the same link.</p>
+      <ul>
+        <li><b>Orange</b> ground shading is the planner's <b>probability map</b>: where the person most likely is.
+          Switch to the live Bayesian posterior under <i>Layers</i>.</li>
+        <li><b>Teal</b> is ground a camera has imaged and the ground station has received.</li>
+        <li>Each drone takes off <b>10 s</b> after the previous one, climbs to <b>120 m</b>, and gets a <b>500 m block</b> to sweep
+          (CPPO) or sweeps a fixed band (lawnmower). When its battery reserve is reached it <b>returns to launch</b>, lands, and the
+          crew <b>swaps the battery</b> (75 s) before it takes off again.</li>
+        <li>The timeline at the bottom shows every drone's phases. Click it, or an entry in the mission log, to jump.</li>
+      </ul>
+      <p class="fine">Recorded from the simulator with <code>python -m viz.record_mission</code>, using the same environment, trained
+        policy and held-out seeds as the evaluation study. The recorder only observes the mission. Drones are drawn enlarged so they
+        stay visible (a real X500 is about 0.6 m across). Terrain relief is illustrative, since the search model flies a constant
+        120 m above ground. Take-off and landing heights are interpolated over their measured durations (60 s and 90 s).</p>
+      <p class="fine">Keys: <kbd>space</kbd> play/pause, <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> &plusmn;30 s, <kbd>O</kbd> overview,
+        <kbd>B</kbd> base, <kbd>T</kbd> top-down, <kbd>1</kbd>-<kbd>6</kbd> follow a drone.</p>
+    </div>
+  </div>
+
+  <div id="loading" class="panel">Loading mission&hellip;</div>
+  <noscript><div class="panel" style="position:fixed;inset:40% 20%;padding:20px">This replay needs JavaScript and WebGL.</div></noscript>
+  <script type="module" src="viewer/viewer.js"></script>
+</body>
+</html>
