@@ -1,0 +1,205 @@
+{
+ "action_grid_n": 10,
+ "agl_safety_margin_m": 1.0,
+ "alt_levels_m": [
+  4.0,
+  6.0,
+  9.0
+ ],
+ "battery": {
+  "capacity_j": 1.0,
+  "dead_penalty": 8.0,
+  "drain_per_step": 0.00104,
+  "drain_speed_coef": 0.0,
+  "home_x_m": 5.0,
+  "home_y_m": 75.0,
+  "low_threshold": 0.2
+ },
+ "camera": {
+  "lean_deg_per_mps": 1.5,
+  "tilt_std_deg": 3.0
+ },
+ "cell_m": 5,
+ "controller": {
+  "action_hold_steps": 8,
+  "arrival_radius_m": 3.0
+ },
+ "detection": {
+  "base_tp": 0.9503,
+  "coverage_follows_footprint": true,
+  "coverage_radius_m": 3.55,
+  "discovery_threshold": 0.5,
+  "fp_alt_scale": [
+   1.0,
+   0.6674,
+   0.297
+  ],
+  "fp_rate": 0.00681,
+  "lkp_sigma_m": 15.0,
+  "realtime_enabled": true,
+  "sensing_radius_m": 5.89,
+  "sensing_sigma_m": 11.78,
+  "tp_alt_scale": [
+   0.9913,
+   1.0,
+   0.9615
+  ]
+ },
+ "detector_card": {
+  "detector": "marker_yolov9t",
+  "eval_set": "markers/card_eval",
+  "path": "/home/odero/PPO_DEPLOY/tests/golden/card_for_golden.json",
+  "sha256": "c97202b58bd2e41bf5ae0d1e94c43afd9f7ac15df9df7234f72480f6e4c7f1a5"
+ },
+ "episode_randomization": {
+  "battery_drain_scale": [
+   0.9,
+   1.3
+  ],
+  "footprint_scale": [
+   0.85,
+   1.35
+  ],
+  "fp_scale": [
+   0.5,
+   2.0
+  ],
+  "lkp_offset_m": [
+   0.0,
+   35.0
+  ],
+  "p_no_prior": 0.3,
+  "p_nominal": 0.2,
+  "spare_batteries": [
+   0,
+   6
+  ],
+  "speed_scale": [
+   0.75,
+   1.0
+  ],
+  "swap_time_scale": [
+   0.7,
+   1.6
+  ],
+  "tp_scale": [
+   0.7,
+   1.0
+  ]
+ },
+ "episode_steps": 1200,
+ "field_kit": {
+  "camera": {
+   "calibrated": false,
+   "cx": 640.0,
+   "cy": 360.0,
+   "dist": [],
+   "fx": 550.0,
+   "fy": 550.0,
+   "height": 720,
+   "sha256": null,
+   "source": "nominal (EFL 1.65 mm / 3.0 um pixels)",
+   "width": 1280
+  },
+  "paper": "a4"
+ },
+ "fleet": {
+  "crash_penalty": 10.0,
+  "hard_separation_penalty": 50.0,
+  "landing_s": 37.0,
+  "launch_stagger_s": 15.0,
+  "min_separation_m": 12.0,
+  "pad_spacing_m": 15.0,
+  "pid_accel_limit_mps2": 0.8,
+  "reset_pid_on_retarget": true,
+  "separation_penalty": 0.5,
+  "spare_batteries": 6,
+  "swap_s": 90.0,
+  "swap_stations": 1,
+  "takeoff_s": 17.0,
+  "voluntary_swap": true,
+  "voluntary_swap_max_battery": 0.6
+ },
+ "lte": {
+  "bandwidth_mbps": 100.0,
+  "carrier_freq_mhz": 900.0,
+  "latency_ms": 0.0,
+  "loss_rate": 0.0,
+  "path_loss_exp": 2.0,
+  "rssi_floor_dbm": -120.0,
+  "rural_shadowing_db": 0.0
+ },
+ "lte_towers": [
+  [
+   5.0,
+   0.5
+  ],
+  [
+   -4.0,
+   0.5
+  ]
+ ],
+ "n_drones": 3,
+ "n_victims": 2,
+ "reward": {
+  "coverage_terminal_coef": 500.0,
+  "discovery_bonus": 200.0,
+  "exploration_coef": 3.0,
+  "info_gain_coef": 8.0,
+  "lost_penalty": 200.0,
+  "lte_quality_coef": 0.0,
+  "near_threshold_bonus_coef": 0.0,
+  "revisit_penalty_coef": 0.0,
+  "step_cost": 0.004,
+  "terminal_mse_coef": 5.0
+ },
+ "rth": {
+  "buffer_s": 5.0,
+  "max_sorties": 4,
+  "recharge_enable": false,
+  "recharge_s": 25.0,
+  "safety_factor": 1.3
+ },
+ "seed_victim_layout": 20260430,
+ "slope_agl_bonus_m": 2.0,
+ "speed_mps": 3.0,
+ "terrain": {
+  "canopy_scale": 0.0,
+  "slope_scale": 0.25
+ },
+ "training": {
+  "checkpoint_interval_steps": 1000000,
+  "deconflict": true,
+  "detailed_step_logging": false,
+  "entropy_coef": 0.003,
+  "entropy_coef_final": 0.003,
+  "envs_per_worker": 4,
+  "eval_interval_updates": 6,
+  "eval_temperature": 0.5,
+  "gae_lambda": 0.95,
+  "gamma": 0.997,
+  "learning_rate": 0.0001,
+  "lr_decay_fraction": 1.0,
+  "lr_final": 3e-05,
+  "num_envs": 12,
+  "ray_workers": 0,
+  "rollout_steps": 64,
+  "target_kl": 0.01,
+  "target_lock": false,
+  "target_minibatches": 16,
+  "target_sps": 1000.0,
+  "torch_threads": 8,
+  "training_lite": true,
+  "update_epochs": 2,
+  "use_ray": true,
+  "value_coef": 0.5,
+  "value_lr": 0.001
+ },
+ "victims": {
+  "survival_max_s": 1800.0,
+  "survival_min_s": 1300.0,
+  "time_of_day_fixed": 0.5,
+  "time_of_day_mode": "fixed"
+ },
+ "world_km": 0.15
+}

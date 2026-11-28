@@ -1,0 +1,11 @@
+# Fast marker detection (detector/fast.py): ONNX Runtime is what `fly_fleet --detector-backend auto` uses.
+# Kept out of requirements.txt on purpose: the training cluster does not need it, and `cluster/preflight.sh` pip-
+# remediates every worker to requirements.txt. Install on the machine that flies (the ground Jetson, your PC):
+#
+#   pip install -r requirements-accel.txt
+#
+# Versions are the ones the speed numbers in docs/detector_speed.md were measured with.
+onnx==1.23.2
+onnxruntime==1.31.1          # on the Jetson use the onnxruntime-gpu build for JetPack instead (CUDA / TensorRT providers)
+onnxslim==0.1.98             # optional: folds constants out of the exported graph
+openvino==2026.4.1           # optional: faster than ONNX Runtime on CPUs with AVX2/AVX-512; SLOWER on this AVX-only dev machine

@@ -29,8 +29,16 @@ import torch.nn as nn
 import torch.optim as optim
 
 from env.analytical_env import AnalyticalDetectionEnv
+from env.deconflict import (BLOCKED_LOGIT, FleetGeometry, layer_enabled, picking_from_env, sample_waypoints,
+                            sample_waypoints_masked, split_layer_columns)
 from ppo.ray_env_pool import EnvPool, RayHeadDisconnected
 from ppo.config import LTE_SEVERITY_OVERRIDES, SAR_EXPERIMENTS, deep_merge
+from ppo.eval_select import (
+    FIXED_EVAL_SEED_OFFSET,
+    CheckpointRecorder,
+    EvalSmoother,
+    combined_score,
+)
 
 # ── Parallel eval worker state (module-level for ProcessPoolExecutor spawn) ──
 # Each spawned worker process calls _init_eval_worker() once via the
@@ -112,6 +120,98 @@ def _current_severity_weights(
     return None
 
 
+def _readout_actions(wp_logits: "torch.Tensor", alt_logits: "torch.Tensor", temperature: float,
+                     geom: "FleetGeometry | None" = None, obs: "np.ndarray | None" = None,
+                     picking: "np.ndarray | None" = None) -> np.ndarray:
+    """One step's action vector (waypoints, then altitudes) from the policy's
+    logits, read out the way eval and deploy fly it: SAMPLED at ``temperature``
+    when it is > 0, else argmax. Coverage/search is a spreading task and an
+    argmax readout collapses to one repeated move (forensic 2026-07-06: argmax
+    combined 0.36 vs temp-0.5 sampling 0.73 on the same checkpoint), so every
+    rollout that is meant to show how the policy behaves must use this, not a
+    bare argmax.
+
+    ``geom`` (a fleet whose training loop has the deconfliction layer, ``training.deconflict``): the waypoints are read out through the
+    layer, exactly as ``ppo.eval_sar._policy_action`` does for the deploy readout; ``obs`` is the observation and ``picking`` which drones
+    take a new waypoint this step (``env.deconflict.picking_from_env``)."""
+    if temperature and float(temperature) > 0.0:
+        from torch.distributions import Categorical as _Cat
+        t = float(temperature)
+        if geom is not None:
+            wp = torch.as_tensor(sample_waypoints(wp_logits[0] / t, geom, obs, picking), dtype=torch.int64).unsqueeze(0)
+        else:
+            wp = _Cat(logits=wp_logits / t).sample()
+        alt = _Cat(logits=alt_logits / t).sample()
+    else:
+        wp = torch.argmax(wp_logits, dim=-1)
+        alt = torch.argmax(alt_logits, dim=-1)
+    return np.concatenate([
+        wp.squeeze(0).cpu().numpy().astype(np.int64),
+        alt.squeeze(0).cpu().numpy().astype(np.int64),
+    ])
+
+
+def probe_policy_behavior(
+    model: "nn.Module",
+    exp_cfg: Dict[str, Any],
+    seed: int,
+    temperature: float,
+    tiers: Tuple[str, ...] = ("ideal", "lte_medium", "lte_harsh"),
+    episodes: int = 3,
+) -> Dict[str, Any]:
+    """How the trained policy actually flies, per LTE tier, with the deploy
+    readout: mean coverage / discovery and the share of altitude choices at
+    each level. Written to ``policy_probe_seed<N>.json`` after training.
+    Indicative, not a benchmark: a handful of episodes per tier (use the
+    release stress suite for numbers). Its job is to show behaviour with the
+    readout that is actually flown -- e.g. on the 2026-10-30 model it showed
+    a stable per-drone altitude split (one drone at 4 m, two at 9 m, 6 m
+    never) on every tier, which the argmax rollouts the trainer used to log
+    could not show (argmax also collapses coverage to ~0.25 vs ~0.66)."""
+    levels = [float(a) for a in exp_cfg.get("alt_levels_m", [])]
+    base = {k: v for k, v in exp_cfg.items() if k != "lte_curriculum"}
+    out: Dict[str, Any] = {}
+    was_training = model.training
+    model.eval()
+    try:
+        for tier in tiers:
+            cfg = deep_merge(base, {"lte": dict(LTE_SEVERITY_OVERRIDES[tier])})
+            counts = np.zeros(max(len(levels), 1), dtype=np.float64)
+            covs: List[float] = []
+            discs: List[float] = []
+            for ep in range(episodes):
+                env = AnalyticalDetectionEnv(cfg)
+                try:
+                    obs, _ = env.reset(seed=seed + ep)
+                    done = False
+                    info: Dict[str, Any] = {}
+                    while not done:
+                        with torch.no_grad():
+                            wp_lg, alt_lg, _ = model(torch.from_numpy(obs).unsqueeze(0))
+                            act = _readout_actions(wp_lg, alt_lg, temperature)
+                        n = int(model.n_drones)
+                        if levels:
+                            for a in act[n:2 * n]:
+                                counts[int(a)] += 1
+                        obs, _, term, trunc, info = env.step(act)
+                        done = bool(term) or bool(trunc)
+                    covs.append(float(info.get("coverage", 0.0)))
+                    discs.append(float(info.get("discovered_total", 0)) / max(1, int(info.get("victims_total", 1))))
+                finally:
+                    env.close()
+            total = float(counts.sum()) or 1.0
+            out[tier] = {
+                "episodes": episodes,
+                "coverage": float(np.mean(covs)),
+                "discovery_rate": float(np.mean(discs)),
+                "alt_usage": {f"{lv:g}": float(counts[i] / total) for i, lv in enumerate(levels)},
+            }
+    finally:
+        if was_training:
+            model.train()
+    return out
+
+
 def _init_eval_worker(
     model_state_dict: Dict[str, Any],
     obs_dim: int,
@@ -152,6 +252,8 @@ def _eval_episode_task(args: tuple) -> Dict[str, Any]:
     env = AnalyticalDetectionEnv(env_cfg)
     try:
         obs, _ = env.reset(seed=ep_seed)
+        # The evaluation reads the policy out the way it is trained and flown: through the deconfliction layer when the run has it (training.deconflict).
+        geom = FleetGeometry.from_env(env) if layer_enabled(env_cfg, env) else None
         done = False
         ep_return = 0.0
         info: Dict[str, Any] = {}
@@ -166,17 +268,8 @@ def _eval_episode_task(args: tuple) -> Dict[str, Any]:
                 # 0.73 on an identical mixed_severe checkpoint -- the argmax
                 # readout, not policy quality, was the ceiling). temperature>0
                 # samples; temperature<=0 keeps the legacy argmax readout.
-                if temperature and float(temperature) > 0.0:
-                    from torch.distributions import Categorical as _Cat
-                    _t = float(temperature)
-                    wp_act = _Cat(logits=wp_logits / _t).sample().squeeze(0).cpu().numpy().astype(_np.int64)
-                    alt_act = _Cat(logits=alt_logits / _t).sample().squeeze(0).cpu().numpy().astype(_np.int64)
-                else:
-                    wp_act = _torch.argmax(wp_logits, dim=-1).squeeze(0).cpu().numpy().astype(_np.int64)
-                    alt_act = _torch.argmax(alt_logits, dim=-1).squeeze(0).cpu().numpy().astype(_np.int64)
-                obs, reward, terminated, truncated, info = env.step(
-                    _np.concatenate([wp_act, alt_act])
-                )
+                act = _readout_actions(wp_logits, alt_logits, temperature, geom, obs, picking_from_env(env) if geom is not None else None)
+                obs, reward, terminated, truncated, info = env.step(act)
                 done = bool(terminated) or bool(truncated)
                 ep_return += float(reward)
         return {
@@ -184,6 +277,10 @@ def _eval_episode_task(args: tuple) -> Dict[str, Any]:
             "discovery_rate": float(info.get("discovered_total", 0))
             / max(1, int(info.get("victims_total", 1))),
             "coverage": float(info.get("coverage", 0.0)),
+            # Safety as flown: 1 if two searching drones came inside the guard's hard separation (both sent home and parked: the release gate's
+            # 2 % limit), and the seconds two airborne drones spent inside the soft zone. Logged every evaluation so a run's trend is visible while it trains.
+            "hard_separation": float(float(info.get("fleet_hard_separations", 0)) > 0),
+            "near_miss_s": float(info.get("fleet_near_misses", 0)),
             # TOD / sensor physics — episode-constant for fixed-TOD experiments;
             # mean across episodes for random-TOD experiments.
             "time_of_day": float(info.get("time_of_day", 0.5)),
@@ -439,6 +536,24 @@ class PPOConfig:
     # policy sampled at temp=0.5 covers ~2x more (forensic 2026-07-06). Deploy
     # (deploy/fly.py) reads out the same way.
     eval_temperature: float = 0.0
+    # The fleet deconfliction layer (env/deconflict.py) inside the training loop: the rollout samples the waypoints the layer allows and
+    # takes the log-probability of THAT distribution (blocked cells removed), the update recomputes it with the stored mask, and the
+    # in-training evaluation reads the policy out through the layer. The policy that learns is then the one that flies (deploy and the
+    # release gate always apply the layer). False = the pre-v4 recipe (the layer only in the readout).
+    deconflict: bool = False
+    # Train only on the steps where an action took effect. The policy is queried every second but a drone adopts a new waypoint only when its hold (paper 2: 14 s) has run
+    # out or it has arrived (env.deconflict.picking_from_env), so ~13 of every 14 samples carry no information about the action they hold: their log-probability gradient is
+    # pure noise, and the joint ratio over 6 drones x 2 heads is clipped by that noise. With the mask the workers append the n "deciding now" flags to each observation row and
+    # the loss sums the log-probability and the entropy over the deciding drones only. False = every step trained on (every earlier run).
+    decision_mask: bool = False
+    # Learning-rate multiplier of the spatial waypoint head's cell network (ActorCritic.cell_net, 169 shared weights), in its own optimizer group on the same schedule.
+    # Its output layer starts near zero so the untrained policy is uniform, and Adam moves each weight about one learning rate per step: with the body's rate it
+    # takes thousands of steps to reach the logit gaps a confident choice between cells needs. 1.0 = the body's rate (and, with the plain linear head, no effect).
+    cell_lr_mult: float = 1.0
+    # Freeze the policy (LR 0) once an evaluation reaches LOCK_THRESHOLD on both coverage and discovery. A legacy stability lock: with
+    # the layer in the evaluation an early stage can reach it long before the policy has met the harder links, so a layered run
+    # turns it off.
+    target_lock: bool = True
     target_sps: float = 1000.0
     torch_threads: int = 8
     # Distributed env-pool controls.  When use_ray=True the trainer spawns
@@ -544,23 +659,48 @@ class PPOConfig:
     #       recovered policy regains a usable LR.
     regression_patience: int = 3
     regression_lr_min_multiplier: float = 0.25
+    # Checkpoint selection (2026-10-30 forensic: the shipped best_model was
+    # the max of 75 single, freshly drawn 30-episode evals -- see
+    # ppo/eval_select.py).
+    #   eval_smoothing_window: best-model selection and the regression guard
+    #     read the mean of the last N evals; nothing is selected until the
+    #     window is full, and it restarts on every curriculum stage change.
+    #   fixed_eval_seed: every eval replays the same episode seeds, so
+    #     eval-to-eval differences are the policy's, not the draw's.
+    #   checkpoint_interval_steps: keep a checkpoint every N steps (plus one
+    #     at each stage change) under <log_dir>/checkpoints/ for the release
+    #     gate to screen; 0 = keep only best_model.
+    eval_smoothing_window: int = 3
+    fixed_eval_seed: bool = True
+    checkpoint_interval_steps: int = 0
+
+
+# Observation layout (env/analytical_env.py ``_observe``): belief map (nc), visited map (nc), 7 numbers per drone (x, y, z, yaw, speed, battery, is_rth: the
+# controller's last received report), link quality per drone (N), 7 scalars, then the fleet block: 5 numbers per drone (target x, target y, ...) + 2 global.
+_OBS_PER_DRONE, _OBS_SCALARS, _FLEET_PER_DRONE, _FLEET_GLOBAL = 7, 7, 5, 2
+_SPATIAL_FEATURES, _SPATIAL_HIDDEN = 10, 8
+_CLAIM_SIGMA = 0.06                       # a drone's target / position "claims" the cells within ~300 m of it (world fraction)
 
 
 class ActorCritic(nn.Module):
-    """Actor-critic network shared between policy and value heads.
+    """Actor-critic network. Three output heads:
+      - waypoint logits  [B, n_drones, action_dim]
+      - altitude logits  [B, n_drones, n_alt_levels]
+      - state value      [B]
 
-    Three output heads:
-      - policy_head  : waypoint logits  [B, n_drones, action_dim]
-      - alt_head     : altitude logits  [B, n_drones, n_alt_levels]
-      - value_head   : state value      [B]
+    The waypoint logits are the point of this class. A waypoint is a CELL of the 25 x 25 search grid, and the policy must learn "go where the belief is high,
+    where nothing has been seen, and that is near me, away from where the others are going". A plain MLP head learns that for each of the 625 outputs
+    separately, through a 256-unit bottleneck, with no notion that neighbouring cells are neighbours: in this environment 55 updates left it exactly where
+    it started (docs/paper3.md, Pilot). The spatial head instead scores every cell with ONE small network shared by all cells and drones, from that cell's
+    own belief and visited flag, their 3 x 3 neighbourhood means, its offset and distance from the drone, and how many other drones are heading to or
+    sitting near it. A handful of shared weights is what a belief-guided search needs, so PPO finds it in a few updates, and the output layer starts at
+    ~zero, so the untrained policy is still uniform.
 
-    Hidden width doubled (128→256, 64→128) versus the original 128→64
-    design.  With the world shrunk to 5 km (obs_dim ≈667 at n_drones=6) the
-    larger body is still fast, and the extra capacity is needed to learn a
-    useful value function (previously EV≈0 across the entire 1 M-step run).
+    The value and altitude heads keep the MLP body over the whole observation (explained variance reached 0.94 with it). When the observation does not
+    have the layout above (a test, another environment) the waypoint head falls back to the plain linear layer.
     """
 
-    def __init__(self, obs_dim: int, action_dim: int, n_drones: int, n_alt_levels: int = 3):
+    def __init__(self, obs_dim: int, action_dim: int, n_drones: int, n_alt_levels: int = 3, spatial: bool = True):
         super().__init__()
         self.action_dim = action_dim
         self.n_drones = n_drones
@@ -571,21 +711,32 @@ class ActorCritic(nn.Module):
             nn.Linear(512, 256),
             nn.Tanh(),
         )
-        self.policy_head = nn.Linear(256, action_dim * n_drones)
-        # Orthogonal init with small gain so logits start near-zero (≈uniform
-        # policy).  Prevents early gradient explosion through the large output
-        # layer when action_dim is high (e.g., 625 actions).
-        nn.init.orthogonal_(self.policy_head.weight, gain=0.01)
-        nn.init.constant_(self.policy_head.bias, 0.0)
-        # Altitude head: small weight init so logits start near-zero, but
-        # bias toward the highest altitude level (index n_alt_levels-1).
-        # At n_alt_levels=3 the bias of +0.5 for level 2 makes argmax select
-        # 120 m altitude before any gradient flows, giving drones a wide
-        # sensing radius (500 m vs 167 m at 40 m) from step 0 — discovery
-        # rate rises from ~30 % (random alt, argmax picks 0) to >80 %
-        # early in training, providing the reward signal the policy needs to
-        # learn systematic coverage.  The small magnitude (0.5) means the
-        # policy can override this preference after a few thousand updates.
+        g = math.isqrt(int(action_dim))
+        self.spatial = bool(spatial) and g * g == action_dim and obs_dim >= 2 * action_dim + (_OBS_PER_DRONE + 1) * n_drones + _OBS_SCALARS
+        if self.spatial:
+            self.grid_n = g
+            self._fleet_start = 2 * action_dim + (_OBS_PER_DRONE + 1) * n_drones + _OBS_SCALARS
+            self._has_targets = obs_dim >= self._fleet_start + _FLEET_PER_DRONE * n_drones + _FLEET_GLOBAL
+            self.cell_net = nn.Sequential(
+                nn.Linear(_SPATIAL_FEATURES, _SPATIAL_HIDDEN), nn.Tanh(),
+                nn.Linear(_SPATIAL_HIDDEN, _SPATIAL_HIDDEN), nn.Tanh(),
+                nn.Linear(_SPATIAL_HIDDEN, 1),
+            )
+            # The output layer starts at exactly zero: every logit is equal, so every seed begins from the SAME uninformative (uniform) policy. With small random weights
+            # (gain 0.01) the untrained network's argmax was a random but deterministic score over cells, and for some seeds that is a perfect sweep (seed 43: coverage 1.000
+            # before any learning, seed 42: 0.025), which would make the untrained control, and "what training bought", a matter of seed luck. Learning is unaffected: the
+            # gradient of the last layer's weights does not depend on their value.
+            nn.init.zeros_(self.cell_net[-1].weight)
+            nn.init.zeros_(self.cell_net[-1].bias)
+            centres = (torch.arange(g, dtype=torch.float32) + 0.5) / g
+            self.register_buffer("_cx", centres.view(1, 1, g, 1).expand(1, 1, g, g).clone(), persistent=False)   # x runs along dim 2: index = gx * g + gy
+            self.register_buffer("_cy", centres.view(1, 1, 1, g).expand(1, 1, g, g).clone(), persistent=False)
+        else:
+            self.policy_head = nn.Linear(256, action_dim * n_drones)
+            # Orthogonal init with small gain so logits start near-zero (~uniform policy): stops early gradient explosion through a large output layer.
+            nn.init.orthogonal_(self.policy_head.weight, gain=0.01)
+            nn.init.constant_(self.policy_head.bias, 0.0)
+        # Altitude head: small weights, biased toward the highest level (120 m): a wide sensing radius from step 0 gives the early reward signal.
         self.alt_head = nn.Linear(256, n_alt_levels * n_drones)
         nn.init.orthogonal_(self.alt_head.weight, gain=0.01)
         _alt_bias = torch.zeros(n_alt_levels * n_drones)
@@ -594,14 +745,71 @@ class ActorCritic(nn.Module):
         self.alt_head.bias = nn.Parameter(_alt_bias)
         self.value_head = nn.Linear(256, 1)
 
+    def _cell_logits(self, obs: torch.Tensor, pairs: "Tuple[torch.Tensor, torch.Tensor] | None" = None) -> torch.Tensor:
+        """The shared cell network over (sample, drone) pairs: all of them -> [B, n_drones, nc]; ``pairs = (sample index, drone index)`` -> [P, nc].
+        Only a drone that is choosing a waypoint this step needs logits (the others' actions are ignored by the environment and carry zero weight in the
+        loss), which is about 1 pair in 14."""
+        B, N, G = obs.shape[0], self.n_drones, self.grid_n
+        nc = G * G
+        if pairs is None:
+            b_idx = torch.arange(B, device=obs.device).repeat_interleave(N)
+            d_idx = torch.arange(N, device=obs.device).repeat(B)
+        else:
+            b_idx, d_idx = pairs
+        P = int(b_idx.shape[0])
+        if P == 0:
+            return obs.new_zeros((0, nc))
+        sel = obs[b_idx]                                                                               # [P, obs_dim]
+        belief = sel[:, :nc].reshape(P, 1, G, G)
+        covered = sel[:, nc:2 * nc].reshape(P, 1, G, G)
+        base = 2 * nc
+        pos_all = sel[:, base:base + _OBS_PER_DRONE * N].reshape(P, N, _OBS_PER_DRONE)[:, :, :2]       # the controller's last report of every drone
+        if self._has_targets:
+            f0 = self._fleet_start
+            tgt_all = sel[:, f0:f0 + _FLEET_PER_DRONE * N].reshape(P, N, _FLEET_PER_DRONE)[:, :, :2]   # where every drone is already heading
+        else:
+            tgt_all = pos_all
+        me = torch.arange(P, device=obs.device)
+        own = pos_all[me, d_idx]                                                                       # [P, 2]
+        not_self = (torch.arange(N, device=obs.device).view(1, N) != d_idx.view(P, 1)).to(obs.dtype).view(P, N, 1, 1)
+        X, Y = self._cx, self._cy                                                                      # [1, 1, G, G]
+        dx = X - own[:, 0].reshape(P, 1, 1, 1)
+        dy = Y - own[:, 1].reshape(P, 1, 1, 1)
+        dist = torch.sqrt(dx * dx + dy * dy + 1e-6)
+
+        def claim(xy: torch.Tensor) -> torch.Tensor:                                                   # [P, N, G, G]: how close each drone's point is to each cell
+            d2 = (X - xy[:, :, 0].reshape(P, N, 1, 1)) ** 2 + (Y - xy[:, :, 1].reshape(P, N, 1, 1)) ** 2
+            return torch.exp(-d2 / (2.0 * _CLAIM_SIGMA * _CLAIM_SIGMA))
+
+        c_t, c_p = claim(tgt_all), claim(pos_all)
+        others_t = (c_t * not_self).sum(dim=1, keepdim=True)                                           # the OTHER drones' targets / positions
+        others_p = (c_p * not_self).sum(dim=1, keepdim=True)
+        own_t = c_t[me, d_idx].unsqueeze(1)                                                            # [P, 1, G, G]
+        b10 = torch.clamp(belief * 10.0, max=5.0)
+        pooled_b = torch.nn.functional.avg_pool2d(b10, 3, 1, 1)
+        pooled_c = torch.nn.functional.avg_pool2d(covered, 3, 1, 1)
+        feats = torch.cat([b10, covered, dist, dx, dy, others_t, others_p, own_t, pooled_b, pooled_c], dim=1)   # [P, 10, G, G]
+        logits = self.cell_net(feats.permute(0, 2, 3, 1)).reshape(P, nc)
+        return logits.reshape(B, N, nc) if pairs is None else logits
+
     def forward(
-        self, obs: torch.Tensor
+        self, obs: torch.Tensor, pairs: "Tuple[torch.Tensor, torch.Tensor] | None" = None
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """-> (waypoint logits, altitude logits, value). Waypoint logits are [B, n_drones, nc], or [P, nc] for ``pairs = (sample index, drone index)``."""
         h = self.body(obs)
-        wp_logits = self.policy_head(h).view(-1, self.n_drones, self.action_dim)
+        if self.spatial:
+            wp_logits = self._cell_logits(obs, pairs)
+        else:
+            wp_logits = self.policy_head(h).view(-1, self.n_drones, self.action_dim)
+            if pairs is not None:
+                wp_logits = wp_logits[pairs[0], pairs[1]]
         alt_logits = self.alt_head(h).view(-1, self.n_drones, self.n_alt_levels)
         value = self.value_head(h).squeeze(-1)
         return wp_logits, alt_logits, value
+
+    def values(self, obs: torch.Tensor) -> torch.Tensor:
+        """The state value only (no waypoint logits): what the bootstrap and the explained-variance pass need over thousands of observations."""
+        return self.value_head(self.body(obs)).squeeze(-1)
 
 
 class _TeeStream:
@@ -660,8 +868,12 @@ class TrainingLogger:
     def _dump_csv(self, rows: List[Dict[str, Any]], path: Path) -> None:
         if not rows:
             return
+        # the union of the rows' keys, in first-seen order: a row with a key the first row lacks must not crash the flush
+        fields: Dict[str, None] = {}
+        for r in rows:
+            fields.update(dict.fromkeys(r))
         with path.open("w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            writer = csv.DictWriter(f, fieldnames=list(fields), restval="")
             writer.writeheader()
             writer.writerows(rows)
 
@@ -703,17 +915,20 @@ class TrainingLogger:
             belief_stack = np.stack([s["belief"] for s in all_snaps], axis=0)
             np.savez_compressed(belief_npz, steps=steps, coverage=coverage, belief=belief_stack)
 
-        return {
-            "episode_csv": str(ep_csv),
-            "ppo_csv": str(ppo_csv),
-            "eval_csv": str(eval_csv),
-            "ray_csv": str(ray_csv),
-            "px4_crossval_csv": str(px4_crossval_csv),
-            "flight_csv": str(flight_csv),
-            "lte_csv": str(lte_csv),
-            "victim_csv": str(victim_csv),
-            "belief_npz": str(belief_npz),
+        files = {
+            "episode_csv": ep_csv,
+            "ppo_csv": ppo_csv,
+            "eval_csv": eval_csv,
+            "ray_csv": ray_csv,
+            "px4_crossval_csv": px4_crossval_csv,
+            "flight_csv": flight_csv,
+            "lte_csv": lte_csv,
+            "victim_csv": victim_csv,
+            "belief_npz": belief_npz,
         }
+        # Only files that were written: an analytical run never produces the
+        # PX4 cross-validation CSV, and the summary used to list it anyway.
+        return {k: str(v) for k, v in files.items() if v.exists()}
 
 
 def explained_variance(y_pred: np.ndarray, y_true: np.ndarray) -> float:
@@ -757,6 +972,9 @@ def _aggregate_eval_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     # per-episode results (evaluate_policy's sequential path doesn't compute
     # them) -- included when available so both eval paths' outputs merge
     # into the same summary dict shape.
+    for key, name in (("hard_separation", "eval_hard_separation_missions"), ("near_miss_s", "eval_near_miss_s")):
+        if results and key in results[0]:
+            out[name] = float(np.mean([r[key] for r in results]))
     for key, default in (
         ("time_of_day", 0.5), ("day_factor", 1.0),
         ("effective_tp", 0.99), ("effective_fp", 0.02),
@@ -806,6 +1024,9 @@ def evaluate_policy(
     """
     from ppo.ray_env_pool import _make_env
 
+    from ppo.config import with_link_split
+
+    env_cfg = with_link_split(env_cfg, "val")          # "val" = the bank's TRAIN runs (checkpoint selection runs during training); only the study reads the held-out runs
     if severity_weights:
         episode_configs = _stratified_severity_episode_configs(env_cfg, severity_weights, episodes)
     else:
@@ -820,6 +1041,7 @@ def evaluate_policy(
             try:
                 torch.manual_seed(seed + ep + 100000)  # reproducible sampling
                 obs, _ = env.reset(seed=seed + ep + 100000)
+                geom = FleetGeometry.from_env(env) if layer_enabled(cfg, env) else None     # through the deconfliction layer when the run trains with it
                 done = False
                 ep_return = 0.0
                 info: Dict[str, Any] = {}
@@ -829,7 +1051,10 @@ def evaluate_policy(
                     if temperature and float(temperature) > 0.0:
                         from torch.distributions import Categorical as _Cat
                         _t = float(temperature)
-                        wp_act = _Cat(logits=wp_logits / _t).sample().squeeze(0).cpu().numpy().astype(np.int64)
+                        if geom is not None:
+                            wp_act = np.asarray(sample_waypoints(wp_logits[0] / _t, geom, obs, picking_from_env(env)), dtype=np.int64)
+                        else:
+                            wp_act = _Cat(logits=wp_logits / _t).sample().squeeze(0).cpu().numpy().astype(np.int64)
                         alt_act = _Cat(logits=alt_logits / _t).sample().squeeze(0).cpu().numpy().astype(np.int64)
                     else:
                         wp_act = torch.argmax(wp_logits, dim=-1).squeeze(0).cpu().numpy().astype(np.int64)
@@ -886,6 +1111,9 @@ def evaluate_policy_parallel(
         severity_weights: current curriculum stage's distribution -- see
                     evaluate_policy()'s docstring for why this matters.
     """
+    from ppo.config import with_link_split
+
+    env_cfg = with_link_split(env_cfg, "val")          # "val" = the bank's TRAIN runs (checkpoint selection runs during training); only the study reads the held-out runs
     if severity_weights:
         episode_configs = _stratified_severity_episode_configs(env_cfg, severity_weights, episodes)
     else:
@@ -963,6 +1191,13 @@ def _cfg_to_ppo(exp_cfg: Dict[str, Any]) -> PPOConfig:
         "regression_patience",
         "regression_lr_min_multiplier",
         "eval_temperature",
+        "eval_smoothing_window",
+        "deconflict",
+        "decision_mask",
+        "cell_lr_mult",
+        "target_lock",
+        "fixed_eval_seed",
+        "checkpoint_interval_steps",
     ):
         if k in tr:
             setattr(cfg, k, tr[k])
@@ -1103,29 +1338,6 @@ def _scale_up_amount(current_workers: int, target_workers: int) -> int:
     if gap >= max(4, int(0.10 * current_workers)):
         return gap
     return 0
-
-
-def _should_run_px4_crossval(now_s: float, last_crossval_s: float, interval_s: float) -> bool:
-    """Whether the periodic PX4/Gazebo cross-validation hook (stage 2 of
-    train_full_pipeline()'s bulk-train -> cross-validate -> fine-tune
-    pipeline) should fire right now.
-
-    Wall-clock-based, NOT update-count-based: a fixed update-count interval
-    means wildly different real overhead depending on cluster scale --
-    confirmed empirically (2026-07-03 real-cluster testing) that a 25-update
-    interval meant cross-validation (~1170s per firing, dominated by real-
-    time physics pacing, roughly constant regardless of scale) consumed
-    ~70% of stage 1's total wall-clock time once auto-scaled to the full
-    936-env cluster, where one PPO update only takes ~18s. Tracking elapsed
-    WALL TIME since the last firing keeps the overhead fraction stable
-    across whatever throughput the cluster (auto-scaling, node speed
-    variance, etc.) actually achieves.
-
-    Disabled entirely when interval_s <= 0 (the default -- ordinary
-    train_one_seed() calls outside the full pipeline never pay the real-
-    physics eval cost unless explicitly asked).
-    """
-    return interval_s > 0 and (now_s - last_crossval_s) >= interval_s
 
 
 def _resolve_pool_topology(ppo_cfg: PPOConfig) -> Tuple[bool, int, int]:
@@ -1293,6 +1505,15 @@ def _resolve_pool_topology(ppo_cfg: PPOConfig) -> Tuple[bool, int, int]:
         return False, 1, max(1, int(ppo_cfg.num_envs))
 
 
+def _select_final_checkpoint(model: torch.nn.Module, final_state: Dict[str, torch.Tensor],
+                             final_score: float, best_score: float, best_path: Path) -> bool:
+    if final_score <= best_score:
+        return False
+    model.load_state_dict(final_state)
+    torch.save(model.state_dict(), best_path)
+    return True
+
+
 def train_one_seed(
     experiment: str,
     exp_cfg: Dict[str, Any],
@@ -1322,35 +1543,8 @@ def train_one_seed(
     # run_matrix()), and mutating it in place would leak sim_backend into
     # every other seed/experiment that later reads the same preset object.
     exp_cfg = dict(exp_cfg)
-    exp_cfg["sim_backend"] = sim_backend
-    if detailed_logging:
-        exp_cfg["px4"] = {**exp_cfg.get("px4", {}), "detailed_logging": True}
-    if sim_backend == "px4_gazebo" and not curriculum_enabled:
-        if curriculum_inherited:
-            # Expected, by-design state for train_full_pipeline()'s stage 3:
-            # fine-tuning intentionally holds LTE severity fixed at whatever
-            # exp_cfg["lte"] was set to (train_full_pipeline() already
-            # stamped that from stage 1's curriculum end-state before
-            # calling here -- see its "fine-tune inherits curriculum stage"
-            # log line) rather than live-progressing the curriculum further
-            # during the brief real-physics fine-tune. Not a misconfiguration
-            # -- informational only, so it doesn't read as the generic
-            # forgot-the-flag warning below.
-            print(
-                f"[train] {experiment!r} on the px4_gazebo backend: LTE "
-                "severity fixed at the curriculum stage inherited from stage "
-                "1 (by design for fine-tuning; not live-progressing further).",
-                flush=True,
-            )
-        else:
-            print(
-                f"[train] WARNING: running {experiment!r} on the px4_gazebo backend "
-                "without --curriculum -- LTE severity is fixed at whatever the "
-                "experiment config bakes in (usually 'ideal') for the ENTIRE run. "
-                "The 'ideal -> mild -> moderate -> harsh' curriculum design goal is "
-                "silently skipped. Pass --curriculum to enable it.",
-                flush=True,
-            )
+    if sim_backend != "analytical":
+        raise ValueError(f"sim_backend {sim_backend!r}: training runs on the analytical environment only (Godot flies the evaluations, ppo/study.py)")
     ppo_cfg = _cfg_to_ppo(exp_cfg)
     # CLI entropy override: lets per-experiment reruns raise/lower entropy without
     # touching the experiment config.  Both coef and coef_final are set together
@@ -1400,7 +1594,7 @@ def train_one_seed(
         "total_envs": int(total_envs),
     }
     try:
-        _dump_effective_config(
+        _eff_cfg_path = _dump_effective_config(
             log_dir=log_dir,
             experiment=experiment,
             seed=seed,
@@ -1410,7 +1604,26 @@ def train_one_seed(
             topology=_topology,
         )
     except Exception as _cfg_exc:
+        _eff_cfg_path = None
         print(f"[config] WARN: failed to persist effective config: {_cfg_exc}", flush=True)
+    # Provenance (paper 3 v2): the exact source tree (dirty or not) as a snapshot + hashes of what the run reads, written BEFORE any step runs.
+    # settings/provenance.py; `python -m ops verify <run dir>` re-checks it later.
+    try:
+        from settings import provenance as _prov
+
+        _arts: Dict[str, Any] = {}
+        if _eff_cfg_path is not None:
+            _arts["effective_config"] = _eff_cfg_path
+        _lk = exp_cfg.get("link") or {}
+        if _lk.get("tier", "ideal") != "ideal":
+            _arts["ns3_bank_meta"] = str(_prov.REPO / "data" / "ns3" / f"n{int(exp_cfg.get('n_drones', 1))}" / "meta.json")
+            _arts["ns3_calibration"] = str(_prov.REPO / "data" / "ns3" / "calibration.json")
+        _prov.write_manifest(log_dir, "train", _arts, {"experiment": experiment, "seed": int(seed), "timesteps": int(timesteps),
+                                                       "sim_backend": sim_backend, "warm_start": str(warm_start) if warm_start else None},
+                             name="provenance.json")
+        print(f"[provenance] wrote {log_dir / 'provenance.json'} (+ source_snapshot.tar.gz)", flush=True)
+    except Exception as _prov_exc:
+        print(f"[provenance] WARN: failed to write the provenance manifest: {_prov_exc}", flush=True)
 
 
     # Probe a local env to read obs/action dims (no stepping; cheap).
@@ -1426,6 +1639,19 @@ def train_one_seed(
     # Altitude levels read from the extended action space layout: first n_drones
     # entries are waypoints, next n_drones are altitude levels.
     n_alt_levels = int(probe_env.action_space.nvec[n_drones]) if len(probe_env.action_space.nvec) > n_drones else 3
+    # The deconfliction layer in the training loop (PPOConfig.deconflict): the pool's rows then carry the layer's columns after the observation.
+    layer_on = layer_enabled(exp_cfg, probe_env)
+    layer_geom = None
+    if layer_on:
+        probe_env.reset(seed=seed)
+        layer_geom = FleetGeometry.from_env(probe_env)
+        print(f"[train] fleet deconfliction layer IN the training loop (radius {layer_geom.radius_m:g} m, momentum {layer_geom.momentum_s:g} s): "
+              f"the policy is sampled, scored and updated through it", flush=True)
+    elif bool(ppo_cfg.deconflict):
+        raise RuntimeError("training.deconflict is set but this experiment has no analytical multi-drone fleet to apply it to")
+    mask_on = bool(ppo_cfg.decision_mask)
+    if mask_on and not (bool(getattr(probe_env, "fleet_enabled", False)) and int(n_drones) > 1):
+        raise RuntimeError("training.decision_mask is set but this experiment has no analytical multi-drone fleet to read the deciding drones from")
     probe_env.close()
 
     pool = EnvPool(
@@ -1464,7 +1690,16 @@ def train_one_seed(
     if curriculum_enabled:
         from ppo.curriculum import CurriculumScheduler
 
-        curriculum = CurriculumScheduler(rng=np.random.default_rng(seed + 9001))
+        from settings import central as _central
+
+        _cc = _central().curriculum
+        curriculum = CurriculumScheduler(
+            rng=np.random.default_rng(seed + 9001),
+            score_window=int(ppo_cfg.eval_smoothing_window),
+            # config/field.toml [curriculum] regression_threshold / regression_min_evals (None = the scheduler's own 0.88 / 20)
+            **({} if _cc.regression_threshold is None else {"regression_threshold": float(_cc.regression_threshold)}),
+            **({} if _cc.regression_min_evals is None else {"regression_min_episodes": int(_cc.regression_min_evals)}),
+        )
         _curriculum_state_path = log_dir / f"curriculum_state_seed{seed}.json"
         if _curriculum_state_path.exists():
             try:
@@ -1496,20 +1731,17 @@ def train_one_seed(
     # advantages even when policy LR must be conservative (large action spaces).
     _base_lr = float(ppo_cfg.learning_rate)
     _value_lr = float(ppo_cfg.value_lr) if float(ppo_cfg.value_lr) > 0.0 else _base_lr
-    optimizer = optim.Adam(
-        [
-            {
-                "params": (
-                    list(model.body.parameters())
-                    + list(model.policy_head.parameters())
-                    + list(model.alt_head.parameters())
-                ),
-                "lr": _base_lr,
-            },
-            {"params": model.value_head.parameters(), "lr": _value_lr, "_is_value": True},
-        ],
-        eps=1e-5,
-    )
+    _value_ids = {id(_p) for _p in model.value_head.parameters()}
+    _cell_ids = {id(_p) for _p in model.cell_net.parameters()} if getattr(model, "spatial", False) else set()
+    _cell_mult = float(ppo_cfg.cell_lr_mult)
+    _groups = [
+        # the body, the plain waypoint layer (when there is no spatial head) and the altitude head
+        {"params": [_p for _p in model.parameters() if id(_p) not in _value_ids and id(_p) not in _cell_ids], "lr": _base_lr},
+        {"params": model.value_head.parameters(), "lr": _value_lr, "_is_value": True},
+    ]
+    if _cell_ids:                       # the spatial head's cell network: the same schedule, scaled by cell_lr_mult
+        _groups.insert(1, {"params": list(model.cell_net.parameters()), "lr": _base_lr * _cell_mult, "_mult": _cell_mult})
+    optimizer = optim.Adam(_groups, eps=1e-5)
 
     logger = TrainingLogger(log_dir=log_dir, experiment=experiment, seed=seed)
 
@@ -1546,6 +1778,17 @@ def train_one_seed(
     # single high-variance stratified eval cannot trigger a spurious
     # restore+LR-cut (see the eval block below).
     consecutive_regression_evals: int = 0
+    # Smoothed best-model selection + the rolling candidate-checkpoint record
+    # (ppo/eval_select.py). Neither is restored on --resume-from-crash: the
+    # smoother just refills over the next few evals, the recorder re-reads its
+    # own index from disk.
+    eval_smoother = EvalSmoother(window=int(ppo_cfg.eval_smoothing_window))
+    ckpt_recorder = CheckpointRecorder(log_dir, seed, int(ppo_cfg.checkpoint_interval_steps))
+    # Hardest curriculum stage reached so far. best_model tracks that stage --
+    # the deployment target -- so after a demotion nothing is selected (and the
+    # guard stays quiet) until the run is back on the frontier; the
+    # re-advance resets the baseline as usual.
+    _max_stage_idx = curriculum.stage_idx if curriculum is not None else 0
 
     # Crash resume: restores optimizer state + step/update counters + RNG
     # state, not just best-model weights. Without this, a driver crash mid-
@@ -1555,6 +1798,8 @@ def train_one_seed(
     # otherwise-reasonable checkpoint story (curriculum stage was already
     # resumable; this closes the model/optimizer/step-count side of it).
     _trainer_state_path = log_dir / f"trainer_state_seed{seed}.pt"
+    if resume_from_crash and os.environ.get("SAR_STRICT_RESUME") == "1" and not _trainer_state_path.exists():
+        raise FileNotFoundError(f"strict resume requires {_trainer_state_path}")
     if resume_from_crash and _trainer_state_path.exists():
         try:
             # weights_only=False: this checkpoint is our own trusted output
@@ -1586,6 +1831,8 @@ def train_one_seed(
                 flush=True,
             )
         except Exception as _resume_exc:
+            if os.environ.get("SAR_STRICT_RESUME") == "1":
+                raise RuntimeError(f"strict resume could not load {_trainer_state_path}") from _resume_exc
             print(
                 f"[train] WARN: --resume-from-crash failed to load "
                 f"{_trainer_state_path} ({_resume_exc}) — starting fresh.",
@@ -1632,9 +1879,9 @@ def train_one_seed(
                 while not _done:
                     _t = torch.from_numpy(_obs).unsqueeze(0)
                     _wp_lg, _alt_lg, _ = _model(_t)
-                    _wp_act = torch.argmax(_wp_lg, dim=-1).squeeze(0).cpu().numpy().astype(np.int64)
-                    _alt_act = torch.argmax(_alt_lg, dim=-1).squeeze(0).cpu().numpy().astype(np.int64)
-                    _act = np.concatenate([_wp_act, _alt_act])
+                    # Deploy readout (sampled), not argmax: the argmax rollout
+                    # showed a different policy than the one that flies.
+                    _act = _readout_actions(_wp_lg, _alt_lg, float(ppo_cfg.eval_temperature))
                     _obs, _, _term, _trunc, _ = _env.step(_act)
                     _done = bool(_term) or bool(_trunc)
             _rows = _env.flight_step_rows
@@ -1664,12 +1911,16 @@ def train_one_seed(
     LOCK_THRESHOLD = 0.92  # need a small margin over the user-facing 0.90
 
     obs_batch_np = pool.last_obs.copy()  # [total_envs, obs_dim]
+    # With the decision mask, only the drones choosing a waypoint this step need waypoint logits (see ActorCritic._cell_logits); the loss scores the same pairs.
+    pair_mode = bool(mask_on and not layer_on and getattr(model, "spatial", False))
 
     started = time.time()
     while total_steps < timesteps:
         t_rollout = time.time()
 
         obs_buf: List[np.ndarray] = []
+        mask_buf: List[np.ndarray] = []
+        pick_buf: List[np.ndarray] = []
         act_buf: List[np.ndarray] = []
         logp_buf: List[np.ndarray] = []
         val_buf: List[np.ndarray] = []
@@ -1677,15 +1928,52 @@ def train_one_seed(
         done_buf: List[np.ndarray] = []
 
         for _ in range(int(ppo_cfg.rollout_steps)):
-            obs_batch_t = torch.tensor(obs_batch_np, dtype=torch.float32)
-            wp_logits, alt_logits, values = model(obs_batch_t)
+            if layer_on:
+                obs_core, pick_np, base_np = split_layer_columns(obs_batch_np, obs_dim, n_drones, action_dim)
+            elif mask_on:                      # the pool appended the n "deciding now" flags after the observation (ppo/ray_env_pool.py)
+                obs_core = obs_batch_np[:, :obs_dim]
+                pick_np = obs_batch_np[:, obs_dim:obs_dim + n_drones] > 0.5
+            else:
+                obs_core = obs_batch_np
+            obs_batch_t = torch.tensor(obs_core, dtype=torch.float32)
+            if pair_mode:                      # waypoint logits only for the drones that are choosing now (the others' actions are ignored by the environment)
+                _pk_b = torch.as_tensor(pick_np)
+                _b_idx, _d_idx = torch.nonzero(_pk_b, as_tuple=True)
+                wp_pairs, alt_logits, values = model(obs_batch_t, pairs=(_b_idx, _d_idx))
+            else:
+                wp_logits, alt_logits, values = model(obs_batch_t)
             # Sample waypoint and altitude actions independently.
-            wp_dist = torch.distributions.Categorical(logits=wp_logits)
             alt_dist = torch.distributions.Categorical(logits=alt_logits)
-            wp_actions = wp_dist.sample()   # [B, n_drones]
+            if layer_on:
+                # The policy that is sampled (and scored) is the layer's: blocked cells removed for the drones that are choosing. The workers
+                # shipped the cells blocked by the others' CURRENT paths (exact when one drone chooses); the rare steps with two choosers are
+                # redone in the layer's own order, where the later one sees the earlier one's new path (env.deconflict.sample_waypoints_masked).
+                block_t = torch.as_tensor(base_np)
+                wp_actions = torch.distributions.Categorical(logits=wp_logits.detach().masked_fill(block_t, BLOCKED_LOGIT)).sample()
+                for b in np.flatnonzero(pick_np.sum(axis=1) >= 2):
+                    acts, blk = sample_waypoints_masked(wp_logits[b].detach(), layer_geom, obs_core[b], pick_np[b])
+                    wp_actions[b] = torch.as_tensor(acts, dtype=wp_actions.dtype)
+                    block_t[b] = torch.as_tensor(blk)
+                wp_dist = torch.distributions.Categorical(logits=wp_logits.masked_fill(block_t, BLOCKED_LOGIT))
+            elif pair_mode:
+                wp_actions = torch.zeros((obs_batch_t.shape[0], n_drones), dtype=torch.int64)
+                wp_logp = torch.zeros(obs_batch_t.shape[0])                                                  # [B]: summed over the drones that chose
+                if _b_idx.numel() > 0:                                                                      # (a step where nobody chooses has nothing to sample)
+                    _pair_dist = torch.distributions.Categorical(logits=wp_pairs)
+                    _sampled = _pair_dist.sample()
+                    wp_actions[_b_idx, _d_idx] = _sampled
+                    wp_logp = wp_logp.index_add(0, _b_idx, _pair_dist.log_prob(_sampled))
+            else:
+                wp_dist = torch.distributions.Categorical(logits=wp_logits)
+                wp_actions = wp_dist.sample()   # [B, n_drones]
             alt_actions = alt_dist.sample() # [B, n_drones]
             # Combined log-prob: sum over drones AND action heads.
-            logp = wp_dist.log_prob(wp_actions).sum(dim=-1) + alt_dist.log_prob(alt_actions).sum(dim=-1)  # [B]
+            if mask_on:                        # only the drones whose action takes effect this step
+                _pk = torch.as_tensor(pick_np, dtype=torch.float32)
+                _wp_part = wp_logp if pair_mode else (wp_dist.log_prob(wp_actions) * _pk).sum(dim=-1)
+                logp = _wp_part + (alt_dist.log_prob(alt_actions) * _pk).sum(dim=-1)  # [B]
+            else:
+                logp = wp_dist.log_prob(wp_actions).sum(dim=-1) + alt_dist.log_prob(alt_actions).sum(dim=-1)  # [B]
 
             # Concatenate [wp | alt] along drone axis → [B, 2*n_drones]
             # so env.step receives the full joint action vector.
@@ -1786,10 +2074,18 @@ def train_one_seed(
                     "sensor_mode": str(info.get("sensor_mode", "thermal")),
                     "effective_tp": float(info.get("effective_tp", 0.99)),
                     "effective_fp": float(info.get("effective_fp", 0.02)),
+                    # the episode's link telemetry (report / command delivery, delay, packets per message: env/lte_link.py)
+                    "lte_severity": str(info.get("lte_severity", "")),
+                    **{k: v for k, v in info.items() if k.startswith("link_")},
+                    **{k: float(v) for k, v in info.items() if k.startswith("fleet_")},
                 }
                 logger.log_episode(ep_row)
 
-            obs_buf.append(obs_batch_np)
+            obs_buf.append(obs_core)
+            if layer_on:
+                mask_buf.append(block_t.cpu().numpy())
+            if mask_on:
+                pick_buf.append(pick_np.astype(np.float32))
             act_buf.append(actions_np)
             logp_buf.append(logp.detach().cpu().numpy().astype(np.float32))
             val_buf.append(values.detach().cpu().numpy().astype(np.float32))
@@ -1805,8 +2101,8 @@ def train_one_seed(
 
         t_prep = time.time()
         with torch.no_grad():
-            obs_last = torch.tensor(obs_batch_np.astype(np.float32), dtype=torch.float32)
-            _, _, next_values_t = model(obs_last)
+            obs_last = torch.tensor(obs_batch_np[:, :obs_dim].astype(np.float32), dtype=torch.float32)
+            next_values_t = model.values(obs_last)
             next_values = next_values_t.detach().cpu().numpy().astype(np.float32)
 
         rewards = np.stack(rew_buf, axis=0)
@@ -1830,7 +2126,13 @@ def train_one_seed(
             nv = values_raw[t]
 
         returns = adv + values_raw  # raw scale: used for value-head training target
-        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        # With the decision mask only the samples where some drone's choice took effect carry a policy gradient; the advantage is normalised over
+        # THOSE (2026-11-27: in v7 a drone chooses once per sweep, ~2-3 % of samples, and the statistics of the other ~97 % set the scale).
+        _dec = (np.concatenate(pick_buf, axis=0).sum(axis=-1) > 0).reshape(adv.shape) if mask_on else None
+        if _dec is not None and int(_dec.sum()) >= 2:
+            adv = (adv - adv[_dec].mean()) / (adv[_dec].std() + 1e-8)
+        else:
+            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
 
         # Normalise return targets so the value head operates in a unit-scale
         # space.  Update running stats for next iteration's GAE denormalisation.
@@ -1842,7 +2144,9 @@ def train_one_seed(
 
         obs_tensor = torch.tensor(np.concatenate(obs_buf, axis=0), dtype=torch.float32)
         act_tensor = torch.tensor(np.concatenate(act_buf, axis=0), dtype=torch.int64)
+        mask_tensor = torch.as_tensor(np.concatenate(mask_buf, axis=0)) if layer_on else None   # [N, n_drones, action_dim] bool
         old_logp_tensor = torch.tensor(np.concatenate(logp_buf, axis=0), dtype=torch.float32)
+        pick_tensor = torch.as_tensor(np.concatenate(pick_buf, axis=0)) if mask_on else None      # [N, n_drones] 1.0 where the action took effect
         adv_tensor = torch.tensor(adv.reshape(-1), dtype=torch.float32)
         ret_tensor = torch.tensor(returns_norm.reshape(-1), dtype=torch.float32)
         # Old value predictions in the SAME normalised space as ret_tensor.
@@ -1882,7 +2186,7 @@ def train_one_seed(
             lr_now = 0.0
             vlr_now = 0.0
         for _pg in optimizer.param_groups:
-            _pg["lr"] = vlr_now if _pg.get("_is_value") else lr_now
+            _pg["lr"] = vlr_now if _pg.get("_is_value") else lr_now * float(_pg.get("_mult", 1.0))
 
         # ── Entropy annealing (linear) ──────────────────────────────────────
         # Starts high to prevent premature convergence at the 55% random-
@@ -1916,23 +2220,54 @@ def train_one_seed(
             epoch_kls: List[float] = []
             for start in range(0, n, _mb_size):
                 mb = idxs[start : start + _mb_size]
-                wp_logits_new, alt_logits_new, values_new = model(obs_tensor[mb])
                 # Split stored joint actions: [B, 2*n_drones] → [wp, alt]
                 _act_mb = act_tensor[mb]               # [mb, 2*n_drones]
                 _wp_act_mb = _act_mb[:, :n_drones]    # [mb, n_drones]
                 _alt_act_mb = _act_mb[:, n_drones:]   # [mb, n_drones]
-                wp_dist_new = torch.distributions.Categorical(logits=wp_logits_new)
+                if pair_mode:                         # waypoint logits only for the (sample, drone) pairs whose action took effect: the rest have zero weight
+                    _pk = pick_tensor[mb]
+                    _b_idx, _d_idx = torch.nonzero(_pk > 0, as_tuple=True)
+                    wp_pairs_new, alt_logits_new, values_new = model(obs_tensor[mb], pairs=(_b_idx, _d_idx))
+                    wp_dist_new = torch.distributions.Categorical(logits=wp_pairs_new) if _b_idx.numel() > 0 else None
+                else:
+                    wp_logits_new, alt_logits_new, values_new = model(obs_tensor[mb])
+                    if mask_tensor is not None:          # the same cells removed as when the action was sampled
+                        wp_logits_new = wp_logits_new.masked_fill(mask_tensor[mb], BLOCKED_LOGIT)
+                    wp_dist_new = torch.distributions.Categorical(logits=wp_logits_new)
                 alt_dist_new = torch.distributions.Categorical(logits=alt_logits_new)
-                logp = (
-                    wp_dist_new.log_prob(_wp_act_mb).sum(dim=-1)
-                    + alt_dist_new.log_prob(_alt_act_mb).sum(dim=-1)
-                )
-                entropy = 0.5 * (wp_dist_new.entropy().mean() + alt_dist_new.entropy().mean())
+                if pair_mode:
+                    _npk = _pk.sum().clamp(min=1.0)
+                    logp = (alt_dist_new.log_prob(_alt_act_mb) * _pk).sum(dim=-1)
+                    _wp_ent = torch.zeros(())
+                    if wp_dist_new is not None:
+                        logp = logp.index_add(0, _b_idx, wp_dist_new.log_prob(_wp_act_mb[_b_idx, _d_idx]))   # [P] summed per sample
+                        _wp_ent = wp_dist_new.entropy().sum()
+                    entropy = 0.5 * (_wp_ent / _npk + (alt_dist_new.entropy() * _pk).sum() / _npk)
+                elif pick_tensor is not None:
+                    _pk = pick_tensor[mb]
+                    _npk = _pk.sum().clamp(min=1.0)
+                    logp = (wp_dist_new.log_prob(_wp_act_mb) * _pk).sum(dim=-1) + (alt_dist_new.log_prob(_alt_act_mb) * _pk).sum(dim=-1)
+                    entropy = 0.5 * ((wp_dist_new.entropy() * _pk).sum() / _npk + (alt_dist_new.entropy() * _pk).sum() / _npk)
+                else:
+                    logp = (
+                        wp_dist_new.log_prob(_wp_act_mb).sum(dim=-1)
+                        + alt_dist_new.log_prob(_alt_act_mb).sum(dim=-1)
+                    )
+                    entropy = 0.5 * (wp_dist_new.entropy().mean() + alt_dist_new.entropy().mean())
 
                 ratio = torch.exp(logp - old_logp_tensor[mb])
                 surr1 = ratio * adv_tensor[mb]
                 surr2 = torch.clamp(ratio, 1.0 - ppo_cfg.clip_eps, 1.0 + ppo_cfg.clip_eps) * adv_tensor[mb]
-                policy_loss = -torch.min(surr1, surr2).mean()
+                if pick_tensor is not None:
+                    # the mean over the samples that carry a decision, not over every sample (2026-11-27): a sample whose drones all kept their
+                    # plan has logp = old_logp = 0 and no gradient, and averaging it in shrank v7's policy gradient ~40x (the first v7 run's
+                    # policy never left uniform: KL ~1e-6 for 3 M steps)
+                    _w = (_pk.sum(dim=-1) > 0).to(surr1.dtype)
+                    _nw = _w.sum().clamp(min=1.0)
+                    policy_loss = -(torch.min(surr1, surr2) * _w).sum() / _nw
+                else:
+                    _w, _nw = None, None
+                    policy_loss = -torch.min(surr1, surr2).mean()
                 # Clipped value loss (standard PPO — Schulman 2017 §3).
                 # Clips value predictions to within clip_eps of the old
                 # rollout predictions to prevent the value head from making
@@ -1964,9 +2299,15 @@ def train_one_seed(
                     # target_kl is a per-head budget that is scale-invariant
                     # in n_drones (=1 now; kept generic -- see
                     # PPOConfig.target_kl docstring).
-                    approx_kl = float(
-                        ((old_logp_tensor[mb] - logp).mean() / float(model.n_drones)).item()
-                    )
+                    _dkl = old_logp_tensor[mb] - logp
+                    if _w is not None:
+                        # per DECISION (2026-11-27): the k3 estimator (ratio - 1 - log ratio, never negative; the plain old - new went negative and
+                        # read ~1e-5 while one update made the v7 policy deterministic), summed over the deciding samples, over the decisions in them
+                        # (usually one drone per sample: dividing by n_drones understated the change 3-6x)
+                        _k3 = torch.expm1(-_dkl) + _dkl
+                        approx_kl = float(((_k3 * _w).sum() / (_pk.sum().clamp(min=1.0))).item())
+                    else:
+                        approx_kl = float((_dkl.mean() / float(model.n_drones)).item())
 
                 policy_losses.append(float(policy_loss.item()))
                 value_losses.append(float(value_loss.item()))
@@ -1974,16 +2315,19 @@ def train_one_seed(
                 kls.append(approx_kl)
                 epoch_kls.append(approx_kl)
                 grad_norms.append(grad_norm)
+                if pick_tensor is not None and ppo_cfg.target_kl > 0.0 and approx_kl > 1.5 * ppo_cfg.target_kl:
+                    break                                # the decision-masked policy moved enough this update: stop at once, not at the epoch's end
             # KL early stopping: abort remaining epochs if the mean KL for this
             # epoch exceeds the target.  Prevents catastrophic policy updates
             # when a single rollout batch happens to push the policy too far.
-            if ppo_cfg.target_kl > 0.0 and float(np.mean(epoch_kls)) > ppo_cfg.target_kl:
+            if ppo_cfg.target_kl > 0.0 and (float(np.mean(epoch_kls)) > ppo_cfg.target_kl
+                                            or (pick_tensor is not None and epoch_kls and epoch_kls[-1] > 1.5 * ppo_cfg.target_kl)):
                 break
 
         update_s = time.time() - t_update
 
         with torch.no_grad():
-            _, _, v_pred = model(obs_tensor)
+            v_pred = model.values(obs_tensor)
         # Denormalise v_pred to raw scale before computing EV so the metric
         # reflects true value-function quality (not the normalised-space fit).
         v_pred_raw = v_pred.detach().cpu().numpy() * _vret_std + _vret_mean
@@ -2032,13 +2376,19 @@ def train_one_seed(
                 "seed": seed,
                 "experiment": experiment,
                 **evaluate_policy_parallel(
-                    model, exp_cfg, seed=seed + total_steps, episodes=30, n_threads=8,
+                    model, exp_cfg,
+                    # Same episodes every eval (see FIXED_EVAL_SEED_OFFSET).
+                    seed=(seed + FIXED_EVAL_SEED_OFFSET) if ppo_cfg.fixed_eval_seed else (seed + total_steps),
+                    episodes=30, n_threads=8,
                     severity_weights=_current_severity_weights(exp_cfg, curriculum),
                     temperature=float(ppo_cfg.eval_temperature),
                 ),
             }
             eval_s = time.time() - t_eval
             logger.log_eval(eval_row)
+            if "eval_hard_separation_missions" in eval_row:
+                print(f"[eval] @{total_steps}: coverage {eval_row['eval_coverage']:.3f} discovery {eval_row['eval_discovery_rate']:.3f} "
+                      f"hard separations {eval_row['eval_hard_separation_missions']:.1%} of missions, near-miss {eval_row.get('eval_near_miss_s', 0.0):.1f} s", flush=True)
             # Save best model on COMBINED score (0.8*cov + 0.2*disc).
             # Coverage carries 80 % weight because it is the harder objective
             # and the primary training target (>90 %).  Discovery is already
@@ -2048,7 +2398,12 @@ def train_one_seed(
             # cov=81%,disc=100% → 0.848 (correctly behind cov=90%).
             _ecov = float(eval_row.get("eval_coverage", 0.0))
             _edisc = float(eval_row.get("eval_discovery_rate", 0.0))
-            _combined = 0.8 * _ecov + 0.2 * _edisc
+            _combined = combined_score(_ecov, _edisc)
+            # Selection and the regression guard run on the smoothed score
+            # (mean of the last eval_smoothing_window evals); the raw eval is
+            # still what gets logged and what the lock check below uses.
+            _s_cov, _s_disc, _s_combined = eval_smoother.push(_ecov, _edisc)
+            _stage_changed = False
 
             if curriculum is not None:
                 _stage_before = curriculum.stage_name
@@ -2073,8 +2428,21 @@ def train_one_seed(
                     # an easy-stage score the policy can never beat once the
                     # channel degrades.
                     _stage_advanced = curriculum.stage_idx > _stage_idx_before
+                    _stage_changed = True
+                    _max_stage_idx = max(_max_stage_idx, curriculum.stage_idx)
                     regression_lr_multiplier = 1.0
                     consecutive_regression_evals = 0
+                    # This eval was taken on the stage we just LEFT, so it
+                    # must not seed the new stage's best-model baseline (the
+                    # 2026-10-30 run's final best_model had to beat an
+                    # easy-mix 0.5536 and won by 0.004). Keep the model that
+                    # ended the old stage as a screening candidate, then start
+                    # the smoother over: selection resumes once the window has
+                    # refilled with evals from the NEW stage's mix.
+                    ckpt_recorder.maybe_save(
+                        model, total_steps, _stage_before, _stage_idx_before, _s_combined, force=True
+                    )
+                    eval_smoother.reset()
                     if _stage_advanced:
                         best_combined_score = 0.0
                         best_eval_coverage = 0.0
@@ -2083,7 +2451,8 @@ def train_one_seed(
                     print(
                         f"[curriculum] {_stage_before} -> {curriculum.stage_name} "
                         f"@ {total_steps} steps (combined={_combined:.4f}) — "
-                        f"{'advance' if _stage_advanced else 'demote'}: reset "
+                        f"{'advance' if _stage_advanced else 'demote'} "
+                        f"({curriculum.last_transition_reason}): reset "
                         f"regression baseline + LR multiplier",
                         flush=True,
                     )
@@ -2113,21 +2482,39 @@ def train_one_seed(
             # floor (the seed 42/44 failure mode). The transition is pure; the
             # model save/restore I/O is done here based on the returned action.
             _prev_best_combined = best_combined_score
-            _gd = regression_guard_transition(
-                combined=_combined, ecov=_ecov, edisc=_edisc, total_steps=total_steps,
-                target_locked=target_locked,
-                best_combined_score=best_combined_score,
-                best_eval_coverage=best_eval_coverage,
-                best_eval_discovery=best_eval_discovery,
-                best_at_steps=best_at_steps,
-                regression_lr_multiplier=regression_lr_multiplier,
-                consecutive_regression_evals=consecutive_regression_evals,
-                threshold=float(ppo_cfg.coverage_regression_threshold),
-                lr_factor=float(ppo_cfg.regression_lr_factor),
-                min_steps_since_best=int(ppo_cfg.regression_min_steps_since_best),
-                patience=int(ppo_cfg.regression_patience),
-                lr_min_multiplier=float(ppo_cfg.regression_lr_min_multiplier),
-            )
+            if (
+                _stage_changed
+                or not eval_smoother.full
+                or (curriculum is not None and curriculum.stage_idx < _max_stage_idx)
+            ):
+                # Nothing to select on yet: this eval belongs to the previous
+                # stage's mix, the smoothing window is still refilling, or the
+                # run is demoted below the hardest stage it has reached.
+                _gd = RegressionGuardDecision(
+                    action="hold",
+                    best_combined_score=best_combined_score,
+                    best_eval_coverage=best_eval_coverage,
+                    best_eval_discovery=best_eval_discovery,
+                    best_at_steps=best_at_steps,
+                    regression_lr_multiplier=regression_lr_multiplier,
+                    consecutive_regression_evals=consecutive_regression_evals,
+                )
+            else:
+                _gd = regression_guard_transition(
+                    combined=_s_combined, ecov=_s_cov, edisc=_s_disc, total_steps=total_steps,
+                    target_locked=target_locked,
+                    best_combined_score=best_combined_score,
+                    best_eval_coverage=best_eval_coverage,
+                    best_eval_discovery=best_eval_discovery,
+                    best_at_steps=best_at_steps,
+                    regression_lr_multiplier=regression_lr_multiplier,
+                    consecutive_regression_evals=consecutive_regression_evals,
+                    threshold=float(ppo_cfg.coverage_regression_threshold),
+                    lr_factor=float(ppo_cfg.regression_lr_factor),
+                    min_steps_since_best=int(ppo_cfg.regression_min_steps_since_best),
+                    patience=int(ppo_cfg.regression_patience),
+                    lr_min_multiplier=float(ppo_cfg.regression_lr_min_multiplier),
+                )
             best_combined_score = _gd.best_combined_score
             best_eval_coverage = _gd.best_eval_coverage
             best_eval_discovery = _gd.best_eval_discovery
@@ -2142,7 +2529,9 @@ def train_one_seed(
                 _log_search_pattern(model, exp_cfg, seed, total_steps, log_dir)
                 print(
                     f"[train] best model saved: cov={_ecov:.4f} disc={_edisc:.4f} "
-                    f"combined={_combined:.4f} @ {total_steps} steps",
+                    f"combined={_combined:.4f} (smoothed over {eval_smoother.window} evals: "
+                    f"cov={_s_cov:.4f} disc={_s_disc:.4f} combined={_s_combined:.4f}) "
+                    f"@ {total_steps} steps",
                     flush=True,
                 )
             elif _gd.action == "fire":
@@ -2158,7 +2547,7 @@ def train_one_seed(
                         )
                         print(
                             f"[train] COMBINED REGRESSION @ {total_steps}: "
-                            f"combined={_combined:.4f} < best={_prev_best_combined:.4f}"
+                            f"combined(smoothed)={_s_combined:.4f} < best={_prev_best_combined:.4f}"
                             f"×{ppo_cfg.coverage_regression_threshold:.2f} "
                             f"(x{int(ppo_cfg.regression_patience)} consecutive) — "
                             f"restored best model, LR→{_next_lr_now:.2e} "
@@ -2168,12 +2557,19 @@ def train_one_seed(
                         )
                     except Exception as _exc:
                         print(f"[train] WARN combined regression restore failed: {_exc}", flush=True)
+            if not _stage_changed:  # a stage change already saved one above
+                ckpt_recorder.maybe_save(
+                    model, total_steps,
+                    curriculum.stage_name if curriculum is not None else "-",
+                    curriculum.stage_idx if curriculum is not None else 0,
+                    _s_combined,
+                )
             # Stability lock: once both coverage AND discovery clear the
             # LOCK_THRESHOLD on a 20-episode evaluation, freeze the policy
             # by zeroing the LR.  This guarantees the user-visible "end of
             # training" metric stays at or above the target instead of
             # drifting downward as observed in V12/V13.
-            if (not target_locked) and _ecov >= LOCK_THRESHOLD and _edisc >= LOCK_THRESHOLD:
+            if bool(ppo_cfg.target_lock) and (not target_locked) and _ecov >= LOCK_THRESHOLD and _edisc >= LOCK_THRESHOLD:
                 target_locked = True
                 print(
                     f"[train] TARGET LOCKED: cov={_ecov:.4f} disc={_edisc:.4f} "
@@ -2305,7 +2701,10 @@ def train_one_seed(
             f"[iter] {update_idx:4d} steps={total_steps} sps={sps:.0f} "
             f"sps_win={sps_window:.0f} "
             f"rollout={rollout_s:.1f}s update={update_s:.1f}s eval={eval_s:.1f}s "
-            f"mode={perf_mode}",
+            f"mode={perf_mode}"
+            # learning at a glance (2026-11-27: the first v7 run's policy sat at its initial entropy for 3 M steps and nothing printed it)
+            + (f" ent={ray_rows[-1]['entropy']:.3f} kl={ray_rows[-1].get('kl_divergence', float('nan')):.2e} ev={ray_rows[-1]['explained_variance']:+.3f}"
+               if ray_rows and 'entropy' in ray_rows[-1] else ""),
             flush=True,
         )
 
@@ -2377,6 +2776,10 @@ def train_one_seed(
                 # dropping an already-dead worker costs nothing to do
                 # immediately, unlike spinning up new actors here.
                 _target_workers = _target_worker_count(_now_cpus)
+                if int(ppo_cfg.ray_workers) > 0:
+                    # an explicit worker count is a ceiling (2026-11-27: two runs sharing the cluster, 100 workers each, both tried to grow at
+                    # update 50 into CPUs the other held; every new actor timed out at init and both runs stalled)
+                    _target_workers = min(_target_workers, int(ppo_cfg.ray_workers))
                 _room_to_grow = _scale_up_amount(pool.n_workers, _target_workers)
                 if _room_to_grow > 0:
                     print(
@@ -2392,66 +2795,6 @@ def train_one_seed(
             except Exception:
                 pass
 
-        # ── Periodic PX4/Gazebo cross-validation (stage 2 of the 3-stage
-        # bulk-train -> cross-validate -> fine-tune pipeline; see
-        # train_full_pipeline()) ─────────────────────────────────────────
-        # Runs a small greedy eval of the CURRENT policy against the real
-        # PX4 SITL + Gazebo Harmonic + ns-3 stack, on the driver (not
-        # through Ray -- low frequency and small episode count make this
-        # the simplest and safest option; distributing it would reintroduce
-        # the node-exclusivity/port-collision concerns real PX4/Gazebo
-        # workers already need careful handling for). Logged side-by-side
-        # with the best analytical-eval score so far so sim-to-real
-        # divergence is visible in the logs over the course of training.
-        # Disabled by default (px4_crossval_interval_s=0) so ordinary
-        # analytical-only runs never pay this cost. A PX4/Gazebo hiccup
-        # here must NEVER abort bulk training -- broad except, logged and
-        # skipped.
-        if _should_run_px4_crossval(time.time(), _last_crossval_wall_s, px4_crossval_interval_s):
-            # Reset the anchor before attempting, not after succeeding: a
-            # repeatedly-failing real backend must not retry every single
-            # iteration (a retry storm), it should wait a full interval
-            # before trying again same as a successful firing would.
-            _last_crossval_wall_s = time.time()
-            try:
-                _px4_cfg = dict(exp_cfg)
-                _px4_cfg["sim_backend"] = "px4_gazebo"
-                _px4_cfg["px4"] = {
-                    "node_id": "crossval", "slot": 0,
-                    "detailed_logging": exp_cfg.get("px4", {}).get("detailed_logging", False),
-                }
-                _t_crossval = time.time()
-                _crossval_result = evaluate_policy(model, _px4_cfg, seed=seed + total_steps, episodes=2)
-                _crossval_s = time.time() - _t_crossval
-                _px4_cov = float(_crossval_result.get("eval_coverage", 0.0))
-                _px4_disc = float(_crossval_result.get("eval_discovery_rate", 0.0))
-                logger.log_px4_crossval({
-                    "timesteps_total": total_steps,
-                    "update_idx": update_idx,
-                    "seed": seed,
-                    "experiment": experiment,
-                    "px4_eval_coverage": _px4_cov,
-                    "px4_eval_discovery_rate": _px4_disc,
-                    "px4_eval_return_mean": float(_crossval_result.get("eval_return_mean", 0.0)),
-                    "px4_eval_episodes": int(_crossval_result.get("eval_episodes", 0)),
-                    "analytical_best_eval_coverage": best_eval_coverage,
-                    "analytical_best_eval_discovery": best_eval_discovery,
-                    "crossval_wall_s": _crossval_s,
-                })
-                print(
-                    f"[px4-crossval] @ {total_steps} steps: "
-                    f"px4_coverage={_px4_cov:.3f} px4_discovery={_px4_disc:.3f} "
-                    f"(vs analytical best cov={best_eval_coverage:.3f}) "
-                    f"[{_crossval_s:.1f}s]",
-                    flush=True,
-                )
-            except Exception as _crossval_exc:
-                print(
-                    f"[px4-crossval] WARN: cross-validation failed, skipping "
-                    f"({_crossval_exc}) -- bulk training continues.",
-                    flush=True,
-                )
-
     # ── Restore best-model weights for end-of-training evaluation ──────
     # Load best_model.pt (saved at peak combined score) so the reported
     # final metrics reflect the best policy actually achieved during
@@ -2465,9 +2808,11 @@ def train_one_seed(
     # the best_model.pt to be an early checkpoint while the final policy
     # is genuinely better.
     final_eval: Dict[str, float] = {}
+    final_model_selected = False
     best_path = log_dir / f"best_model_seed{seed}.pt"
     _final_severity_weights = _current_severity_weights(exp_cfg, curriculum)
     if best_path.exists():
+        final_model_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         # 1. Evaluate the final (end-of-training) model first.
         try:
             final_model_eval = evaluate_policy_parallel(
@@ -2477,11 +2822,9 @@ def train_one_seed(
             )
             _final_cov = float(final_model_eval.get("eval_coverage", 0.0))
             _final_disc = float(final_model_eval.get("eval_discovery_rate", 0.0))
-            _final_combined = 0.7 * _final_cov + 0.3 * _final_disc
+            _final_combined = combined_score(_final_cov, _final_disc)
         except Exception as exc:
-            print(f"[train] WARN final-model eval failed: {exc}", flush=True)
-            final_model_eval = {}
-            _final_combined = 0.0
+            raise RuntimeError("final-model evaluation failed") from exc
 
         # 2. Load and evaluate the saved best model.
         try:
@@ -2492,7 +2835,7 @@ def train_one_seed(
                 flush=True,
             )
         except Exception as exc:
-            print(f"[train] WARN failed to restore best_model.pt: {exc}", flush=True)
+            raise RuntimeError(f"failed to restore {best_path}") from exc
         # 50-episode final evaluation gives a tight CI on the reported
         # numbers (std/sqrt(50) ≈ 0.014 for coverage).
         try:
@@ -2503,14 +2846,13 @@ def train_one_seed(
             )
             _best_cov = float(best_model_eval.get("eval_coverage", 0.0))
             _best_disc = float(best_model_eval.get("eval_discovery_rate", 0.0))
-            _best_combined = 0.7 * _best_cov + 0.3 * _best_disc
+            _best_combined = combined_score(_best_cov, _best_disc)
         except Exception as exc:
-            print(f"[train] WARN best-model eval failed: {exc}", flush=True)
-            best_model_eval = {}
-            _best_combined = 0.0
+            raise RuntimeError("best-model evaluation failed") from exc
 
         # 3. Pick the better of the two.
-        if _final_combined > _best_combined:
+        final_model_selected = _select_final_checkpoint(model, final_model_state, _final_combined, _best_combined, best_path)
+        if final_model_selected:
             final_eval = final_model_eval
             print(
                 f"[train] FINAL EVAL (50 ep, final-model wins): "
@@ -2542,17 +2884,17 @@ def train_one_seed(
         _log_cfg["training"]["training_lite"] = False
         _log_cfg["training"]["detailed_step_logging"] = True
         _log_env = AnalyticalDetectionEnv(_log_cfg)  # no seed to constructor
-        print("[train] collecting 5-ep diagnostic log (flight+LTE+belief)...", flush=True)
-        for _ep in range(5):
+        # NOTE: reset() clears the env's per-step row buffers, so only the LAST episode of a loop like this is what the flight/LTE/belief CSVs hold:
+        # one episode is all that is kept, so one is all that is flown (it used to fly five and keep the last, ~8 minutes of the head's time per run).
+        print("[train] collecting diagnostic log (flight+LTE+belief; one episode)...", flush=True)
+        for _ep in range(1):
             _obs, _ = _log_env.reset(seed=seed + 99_000_000 + _ep)
             _done = False
             while not _done:
                 with torch.no_grad():
                     _t_obs = torch.from_numpy(_obs).unsqueeze(0)
                     _wp_lg, _alt_lg, _ = model(_t_obs)
-                    _wp_act = torch.argmax(_wp_lg, dim=-1).squeeze(0).cpu().numpy().astype(np.int64)
-                    _alt_act = torch.argmax(_alt_lg, dim=-1).squeeze(0).cpu().numpy().astype(np.int64)
-                    _act = np.concatenate([_wp_act, _alt_act])
+                    _act = _readout_actions(_wp_lg, _alt_lg, float(ppo_cfg.eval_temperature))
                 _obs, _, _term, _trunc, _ = _log_env.step(_act)
                 _done = bool(_term) or bool(_trunc)
         print(
@@ -2564,8 +2906,33 @@ def train_one_seed(
         )
     except Exception as _exc:
         print(f"[train] WARN diagnostic logging rollout failed: {_exc}", flush=True)
+    # Per-tier behaviour with the deploy readout (altitude usage, coverage,
+    # discovery) on the model the run is shipping (best_model restored above).
+    _probe_path = log_dir / f"policy_probe_seed{seed}.json"
+    try:
+        if exp_cfg.get("link"):
+            # a paper-3 cell's channel is its ns-3 link tier (config "link"), not the analytic "lte" block this probe switches: every "tier" below would
+            # fly the same cell and print identical numbers (and the study evaluates the cells properly), so there is nothing to probe
+            raise RuntimeError("skipped: this experiment's channel is its ns-3 link tier (ppo.study evaluates it)")
+        _probe = probe_policy_behavior(
+            model, exp_cfg, seed=seed + 98_000_000, temperature=float(ppo_cfg.eval_temperature)
+        )
+        _probe_path.write_text(json.dumps(_probe, indent=2))
+        for _tier, _p in _probe.items():
+            _alt = " ".join(f"{k}m={v:.0%}" for k, v in _p["alt_usage"].items())
+            print(
+                f"[train] probe {_tier:<11} cov={_p['coverage']:.3f} disc={_p['discovery_rate']:.2f}"
+                f"  altitude use: {_alt}",
+                flush=True,
+            )
+    except Exception as _exc:
+        print(f"[train] policy probe {_exc if str(_exc).startswith('skipped') else 'FAILED: ' + str(_exc)}", flush=True)
     _diag_envs = [_log_env] if _log_env is not None else []
     logs = logger.flush(train_envs=_diag_envs, ray_rows=ray_rows)
+    if _probe_path.exists():
+        logs["policy_probe"] = str(_probe_path)
+    if ckpt_recorder.enabled:
+        logs["checkpoint_index"] = str(ckpt_recorder.index_path)
     if _log_env is not None:
         try:
             _log_env.close()
@@ -2600,6 +2967,7 @@ def train_one_seed(
         "final_eval_discovery_std": float(final_eval.get("eval_discovery_std", 0.0)),
         "final_eval_return": float(final_eval.get("eval_return_mean", 0.0)),
         "final_eval_episodes": int(final_eval.get("eval_episodes", 0)),
+        "final_model_selected": final_model_selected,
         "mean_sps": float(np.mean([r["sps"] for r in ray_rows])) if ray_rows else 0.0,
         "final_sps": float(ray_rows[-1]["sps"]) if ray_rows else 0.0,
         "mean_env_sps": float(np.mean([r["env_sps"] for r in ray_rows])) if ray_rows else 0.0,
@@ -2612,316 +2980,6 @@ def train_one_seed(
         sys.stdout = _original_stdout
         _tee.close()
     return summary
-
-
-def train_full_pipeline(
-    experiment: str,
-    exp_cfg: Dict[str, Any],
-    seed: int,
-    bulk_timesteps: int,
-    finetune_timesteps: int,
-    log_dir: Path,
-    finetune_workers: int = 0,
-    finetune_lr_scale: float = 0.1,
-    px4_crossval_interval_s: float = 9000.0,
-    warm_start: str = "",
-    detailed_logging: bool = False,
-) -> Dict[str, Any]:
-    """Automated 3-stage sim-to-real training pipeline.
-
-    1. Bulk-train on the fast analytical backend (curriculum enabled), with
-       periodic PX4/Gazebo cross-validation interleaved throughout (stage 2
-       is not a separate blocking phase -- "periodic" means during, not
-       after -- see _should_run_px4_crossval()). The interval is wall-clock
-       (px4_crossval_interval_s), not update-count: a firing costs ~1170s
-       of real, roughly-scale-independent physics time (2 episodes x 180
-       real-time-paced steps), while a PPO update's wall time varies
-       hugely with cluster scale -- confirmed empirically that an update-
-       count interval calibrated at small scale consumed ~70% of stage 1's
-       wall-clock time once auto-scaled to 936 envs, since an update there
-       only takes ~18s. The default (9000s = 2.5h) keeps crossval overhead
-       to roughly ~13% of stage 1's wall time at full cluster scale.
-    2. (interleaved within 1)
-    3. Fine-tune the resulting best checkpoint briefly on the real PX4
-       SITL + Gazebo Harmonic + ns-3 stack, at a reduced learning rate,
-       scaled to use ALL available PX4/Gazebo-capable nodes by default
-       (finetune_workers=0 -- each such worker needs its own physical node,
-       see the px4_slot=1 resource constraint in ray_env_pool.py's
-       _ray_worker_class(); pass an explicit finetune_workers to cap it
-       lower). Also inherits whatever LTE severity stage 1's curriculum
-       reached (not the experiment's default static severity), so fine-
-       tuning doesn't regress the difficulty level already learned.
-
-    Only supported for single-drone experiments: PX4GazeboDetectionEnv (the
-    real-physics backend stage 3 needs) asserts n_drones == 1. Stage 1 and
-    stage 3 write to DIFFERENT log-dir subtrees (log_dir/ and
-    log_dir/finetune/ respectively) so stage 3 cannot clobber stage 1's
-    training history -- stage 3's warm_start still points back at stage 1's
-    checkpoint in the parent directory.
-    """
-    if int(exp_cfg.get("n_drones", 1)) != 1:
-        raise ValueError(
-            f"train_full_pipeline() requires a single-drone experiment "
-            f"(PX4GazeboDetectionEnv supports exactly one drone); "
-            f"{experiment!r} has n_drones={exp_cfg.get('n_drones')}. "
-            f"Use px4_single_drone or another single-drone experiment."
-        )
-
-    # Stage completion is tracked via explicit per-stage sentinel files
-    # written only AFTER a stage's train_one_seed() returns -- NOT via
-    # "does the stage's best_model checkpoint exist". Checkpoint-existence
-    # was the original scheme and it had a real hole, hit live 2026-07-04:
-    # stage 3's warm-start guardrail bootstrap COPIES stage 1's weights to
-    # finetune/best_model_seed<N>.pt at stage-3 START, so a stage 3 that
-    # crashed 30 seconds in looked "complete" to the next invocation, which
-    # then reported the whole pipeline done without training anything.
-    # (Stage 1 had the same latent hole: its best_model appears at the
-    # first eval improvement, minutes in.) Re-invoking the same CLI command
-    # after an infra crash now resumes correctly: each incomplete stage is
-    # re-entered with resume_from_crash=True, which continues from that
-    # stage's own trainer_state checkpoint when one exists.
-    best_ckpt = log_dir / f"best_model_seed{seed}.pt"
-    finetune_log_dir = log_dir / "finetune"
-    finetune_best_ckpt = finetune_log_dir / f"best_model_seed{seed}.pt"
-    stage1_sentinel = log_dir / f"stage1_complete_seed{seed}.json"
-    stage3_sentinel = finetune_log_dir / f"stage3_complete_seed{seed}.json"
-
-    # Backward-compat migration for runs whose stage 1 completed BEFORE the
-    # sentinel scheme existed (e.g. seed 42's 2026-07-04 overnight run):
-    # a best_model plus a trainer_state within one rollout of the target is
-    # a completed stage 1 -- stamp the sentinel so the skip logic below and
-    # every future re-invocation agree.
-    if not stage1_sentinel.exists() and best_ckpt.exists():
-        _ts_path = log_dir / f"trainer_state_seed{seed}.pt"
-        try:
-            if _ts_path.exists():
-                _ts_steps = int(
-                    torch.load(_ts_path, map_location="cpu", weights_only=False)["total_steps"]
-                )
-                if _ts_steps >= int(0.98 * bulk_timesteps):
-                    stage1_sentinel.write_text(json.dumps({
-                        "migrated_from_pre_sentinel_run": True,
-                        "trainer_state_total_steps": _ts_steps,
-                        "bulk_timesteps": bulk_timesteps,
-                    }))
-                    print(
-                        f"[pipeline] stage 1 sentinel migrated from pre-sentinel run "
-                        f"(trainer_state total_steps={_ts_steps}).",
-                        flush=True,
-                    )
-        except Exception as _mig_exc:
-            print(f"[pipeline] WARN: stage-1 sentinel migration check failed: {_mig_exc}", flush=True)
-    # Stage 2 (periodic PX4/Gazebo cross-validation) has no checkpoint of its
-    # own to detect -- it's not a separate blocking phase, it fires on a
-    # wall-clock timer from *inside* stage 1's training loop (see
-    # _should_run_px4_crossval()) and just appends rows to this CSV as a
-    # side effect. Whatever fired already fired by the time stage 1's
-    # checkpoint exists; recover the path here purely so a skipped stage 1
-    # doesn't report it as missing in the returned summary below.
-    existing_crossval_csv = log_dir / f"sar_{experiment}_seed{seed}_px4_crossval.csv"
-    existing_crossval_csv = str(existing_crossval_csv) if existing_crossval_csv.exists() else None
-
-    if stage3_sentinel.exists():
-        print(
-            f"[pipeline] stage 3 completion sentinel found at {stage3_sentinel} "
-            "-- pipeline already complete, nothing to do.",
-            flush=True,
-        )
-        return {
-            "experiment": experiment,
-            "seed": seed,
-            "bulk_stage": {"skipped": True, "checkpoint": str(best_ckpt)},
-            "finetune_stage": {"skipped": True, "checkpoint": str(finetune_best_ckpt)},
-            "px4_crossval_csv": existing_crossval_csv,
-            "finetune_best_model": str(finetune_best_ckpt),
-        }
-
-    if stage1_sentinel.exists():
-        # Stage 1 finished in a previous invocation -- re-running 40M
-        # analytical-backend timesteps just to regenerate a checkpoint
-        # that's already sitting on disk would waste however long stage 1
-        # already took; jump straight to stage 3.
-        print(
-            f"[pipeline] stage 1 already complete ({stage1_sentinel}) -- "
-            "skipping stage 1, resuming directly at stage 3 fine-tune.",
-            flush=True,
-        )
-        bulk_summary: Dict[str, Any] = {
-            "skipped": True,
-            "checkpoint": str(best_ckpt),
-            "log_files": {"px4_crossval_csv": existing_crossval_csv},
-        }
-    else:
-        print(
-            "[pipeline] === STAGE 1+2: bulk-train (analytical) + periodic "
-            "PX4/Gazebo cross-validation ===",
-            flush=True,
-        )
-        bulk_summary = train_one_seed(
-            experiment, exp_cfg, seed=seed, timesteps=bulk_timesteps, log_dir=log_dir,
-            warm_start=warm_start, sim_backend="analytical", curriculum_enabled=True,
-            px4_crossval_interval_s=px4_crossval_interval_s,
-            resume_from_crash=True,
-            detailed_logging=detailed_logging,
-        )
-        if not best_ckpt.exists():
-            raise RuntimeError(
-                f"[pipeline] stage 1 did not produce a best-model checkpoint at "
-                f"{best_ckpt} -- cannot proceed to stage 3 fine-tuning."
-            )
-        stage1_sentinel.write_text(json.dumps({
-            "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "bulk_timesteps": bulk_timesteps,
-            "checkpoint": str(best_ckpt),
-        }))
-
-    # Inherit stage 1's curriculum end-state (not the experiment's static
-    # default) so fine-tuning continues at the difficulty the policy actually
-    # learned to handle, rather than regressing to "ideal" the moment
-    # curriculum_enabled=False takes over for stage 3. Carry the WHOLE
-    # severity distribution + within-episode transition probability (not a
-    # single tier), so the real-PX4/ns-3 fine-tune stays network-aware: the
-    # env samples per-episode severity and mid-flight transitions on the real
-    # backend the same way stage 1 did on the analytical backend.
-    finetune_curriculum = None
-    curriculum_state_path = log_dir / f"curriculum_state_seed{seed}.json"
-    if curriculum_state_path.exists():
-        try:
-            from ppo.curriculum import CurriculumScheduler
-
-            _sched = CurriculumScheduler(rng=np.random.default_rng(seed + 9001))
-            _sched.load_state_dict(json.loads(curriculum_state_path.read_text()))
-            finetune_curriculum = _sched.pool_overrides()
-            print(
-                f"[pipeline] fine-tune inherits curriculum stage: {_sched.stage_name} "
-                f"(severities={_sched.stage.severities}, "
-                f"transition_prob={_sched.stage.within_episode_transition_prob})",
-                flush=True,
-            )
-        except Exception as _curr_exc:
-            print(
-                f"[pipeline] WARN: failed to read curriculum state ({_curr_exc}); "
-                f"fine-tune will use the experiment's default static LTE config.",
-                flush=True,
-            )
-
-    # Size finetune worker count off the actual advertised px4_slot
-    # capacity, not generic alive-node count: the head node (and any node
-    # never PX4-provisioned) is "alive" but advertises no px4_slot resource
-    # at all, so counting it as usable capacity would leave workers
-    # permanently unscheduled by Ray. finetune_workers<=0 (the default)
-    # means "use everything available" -- stage 3 is real-time-paced
-    # (~0.65 SPS per worker, confirmed empirically), so unlike stage 1 it
-    # benefits from using the WHOLE cluster's PX4/Gazebo capacity, not a
-    # small fixed subset -- more workers means near-linear wall-clock
-    # speedup since each is an independent physical simulation.
-    px4_slot_capacity = 1
-    try:
-        import ray as _ray
-
-        if not _ray.is_initialized():
-            # Previously relied on stage 1's train_one_seed() call having
-            # already connected to Ray as a side effect of building ITS env
-            # pool -- true whenever stage 1 actually ran, but false the
-            # moment stage 1 gets skipped (existing checkpoint found above)
-            # and this becomes the first Ray touchpoint in the process. Bare
-            # ignore_reinit_error=True connect (no runtime_env) is enough
-            # here -- this call only reads cluster_resources(); the actual
-            # worker actors get their env vars from the per-actor
-            # runtime_env in ray_env_pool.py's _ray_worker_class() regardless
-            # of what the driver's own ray.init() was given.
-            _ray.init(address="auto", ignore_reinit_error=True, logging_level="WARNING")
-        px4_slot_capacity = max(1, int(_ray.cluster_resources().get("px4_slot", 1)))
-    except Exception:
-        pass
-    if finetune_workers <= 0:
-        capped_workers = px4_slot_capacity
-        print(
-            f"[pipeline] finetune_workers=0 (auto) -> using all "
-            f"{capped_workers} available px4_slot-capable nodes.",
-            flush=True,
-        )
-    else:
-        capped_workers = max(1, min(finetune_workers, px4_slot_capacity))
-        if capped_workers < finetune_workers:
-            print(
-                f"[pipeline] finetune_workers={finetune_workers} capped to "
-                f"{capped_workers} (only {px4_slot_capacity} px4_slot-capable "
-                f"nodes available).",
-                flush=True,
-            )
-
-    base_lr = float(exp_cfg.get("training", {}).get("learning_rate", 1e-4))
-    finetune_lr = base_lr * finetune_lr_scale
-
-    finetune_cfg = dict(exp_cfg)
-    finetune_cfg["training"] = dict(finetune_cfg.get("training", {}))
-    finetune_cfg["training"]["ray_workers"] = capped_workers
-    finetune_cfg["training"]["envs_per_worker"] = 1
-    if finetune_curriculum is not None:
-        # lte_curriculum drives the env's per-episode severity sampling +
-        # within-episode transitions; _lte_severity_name seeds the PX4
-        # daemon's initial reconfigure and logging.
-        finetune_cfg["lte_curriculum"] = finetune_curriculum["lte_curriculum"]
-        finetune_cfg["_lte_severity_name"] = finetune_curriculum["_lte_severity_name"]
-
-    print(
-        f"[pipeline] === STAGE 3: fine-tune on real PX4/Gazebo/ns-3 "
-        f"({capped_workers} workers, lr={finetune_lr:.2e}, "
-        f"{finetune_timesteps} timesteps) ===",
-        flush=True,
-    )
-    # Stage 3 runs on the real PX4/Gazebo/ns-3 stack, which is inherently
-    # flakier than the analytical bulk stage (mavsdk sockets, EKF arm gates,
-    # per-node sim process groups). A Stage-3 blow-up must NOT throw away the
-    # bulk result: best_model_seed<N>.pt already beat the baselines and is the
-    # deployable artifact. So a finetune failure is caught, logged, and
-    # reported as a failed stage that FALLS BACK to the bulk checkpoint, and
-    # the pipeline still completes + writes its summary. The stage-3 sentinel
-    # is deliberately NOT written on failure, so a later --resume re-attempts
-    # the fine-tune from the bulk checkpoint rather than skipping it.
-    try:
-        finetune_summary = train_one_seed(
-            experiment, finetune_cfg, seed=seed, timesteps=finetune_timesteps,
-            log_dir=finetune_log_dir, warm_start=str(best_ckpt),
-            sim_backend="px4_gazebo", curriculum_enabled=False, lr_override=finetune_lr,
-            curriculum_inherited=True, resume_from_crash=True,
-            detailed_logging=detailed_logging,
-        )
-        stage3_sentinel.write_text(json.dumps({
-            "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "finetune_timesteps": finetune_timesteps,
-            "checkpoint": str(finetune_best_ckpt),
-        }))
-        finetune_best_model_path = str(
-            finetune_best_ckpt if finetune_best_ckpt.exists() else best_ckpt
-        )
-    except Exception as _ft_exc:
-        import traceback as _tb
-        print(
-            f"[pipeline] WARN: STAGE 3 fine-tune FAILED "
-            f"({type(_ft_exc).__name__}: {_ft_exc}) -- preserving the bulk result and "
-            f"falling back to the bulk checkpoint {best_ckpt}. Re-run with --resume to "
-            f"retry stage 3.",
-            flush=True,
-        )
-        _tb.print_exc()
-        finetune_summary = {
-            "failed": True,
-            "error": f"{type(_ft_exc).__name__}: {_ft_exc}",
-            "checkpoint": str(best_ckpt),
-        }
-        finetune_best_model_path = str(best_ckpt)
-
-    print("[pipeline] === PIPELINE COMPLETE ===", flush=True)
-    return {
-        "experiment": experiment,
-        "seed": seed,
-        "bulk_stage": bulk_summary,
-        "finetune_stage": finetune_summary,
-        "px4_crossval_csv": bulk_summary.get("log_files", {}).get("px4_crossval_csv"),
-        "finetune_best_model": finetune_best_model_path,
-    }
 
 
 def run_matrix(args: argparse.Namespace) -> int:
@@ -3004,7 +3062,7 @@ def run_matrix(args: argparse.Namespace) -> int:
             print(f"[train] experiment={exp} seed={seed} timesteps={args.timesteps}", flush=True)
             t_exp = time.time()
             try:
-                summary = train_one_seed(exp, exp_cfg, seed=seed, timesteps=args.timesteps, log_dir=log_dir, warm_start=getattr(args, "warm_start", ""), entropy_coef_override=getattr(args, "entropy_coef", -1.0), sim_backend=getattr(args, "sim_backend", "analytical"), curriculum_enabled=getattr(args, "curriculum", False), resume_from_crash=getattr(args, "resume_from_crash", False), detailed_logging=getattr(args, "detailed_logging", False))
+                summary = train_one_seed(exp, exp_cfg, seed=seed, timesteps=args.timesteps, log_dir=log_dir, warm_start=getattr(args, "warm_start", ""), entropy_coef_override=getattr(args, "entropy_coef", -1.0), curriculum_enabled=getattr(args, "curriculum", False), resume_from_crash=getattr(args, "resume_from_crash", False), detailed_logging=False)
             except Exception as exc:  # noqa: BLE001 — fault-tolerant matrix runner
                 # Safety net for the training_driver.log tee (see _TeeStream):
                 # train_one_seed() restores sys.stdout itself right before its
@@ -3092,12 +3150,6 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
                    help="Override PPOConfig.entropy_coef (and entropy_coef_final) for this run. "
                         "Values around 0.05 encourage exploration and prevent victim-clustering in "
                         "high-TP sensor conditions (e.g. thermal at dusk). Negative = use experiment default.")
-    p.add_argument("--sim-backend", choices=["analytical", "px4_gazebo"], default="analytical",
-                   dest="sim_backend",
-                   help="analytical (default): fast closed-form Gym env, no external processes. "
-                        "px4_gazebo: real PX4 SITL + Gazebo Harmonic + MAVSDK + ns-3 LENA daemon per "
-                        "env instance -- requires those installed (see cluster/install_full_sim_stack.sh) "
-                        "and is far heavier per-step; see the plan's phase-1/phase-2 rollout.")
     p.add_argument("--curriculum", action="store_true", default=False,
                    help="Enable the ideal->mild->moderate->harsh LTE curriculum scheduler "
                         "(ppo.curriculum.CurriculumScheduler) instead of the experiment's static "
@@ -3109,98 +3161,13 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
                         "trainer_state_seed<N>.pt in --log-dir (if present) and continue mid-experiment, "
                         "instead of only --resume's whole-experiment skip. Complements --resume, "
                         "does not replace it.")
-    p.add_argument("--full-pipeline", action="store_true", default=False, dest="full_pipeline",
-                   help="Run the automated 3-stage sim-to-real pipeline instead of the matrix runner: "
-                        "(1) bulk-train on the analytical backend with curriculum, periodically (2) "
-                        "cross-validating against real PX4/Gazebo/ns-3, then (3) fine-tuning the best "
-                        "checkpoint briefly on real PX4/Gazebo/ns-3. Requires --experiment naming a "
-                        "single-drone experiment (e.g. px4_single_drone) -- PX4GazeboDetectionEnv "
-                        "supports exactly one drone.")
-    p.add_argument("--px4-crossval-interval-seconds", type=float, default=9000.0,
-                   dest="px4_crossval_interval_seconds", metavar="SECONDS",
-                   help="With --full-pipeline: run the PX4/Gazebo cross-validation hook every SECONDS "
-                        "of wall-clock time during stage 1 (default 9000 = 2.5h). Wall-clock, not "
-                        "update-count: a firing costs ~1170s of real, roughly scale-independent physics "
-                        "time, while a PPO update's wall time varies hugely with cluster scale -- the "
-                        "default keeps crossval overhead to roughly ~13%% of stage 1's wall time at "
-                        "full (~936-env) cluster scale. 0 disables cross-validation entirely (stage 1 "
-                        "still runs, but stage 3 loses its diagnostic history of sim-to-real divergence "
-                        "over the course of training).")
-    p.add_argument("--finetune-timesteps", type=int, default=20_000, dest="finetune_timesteps", metavar="N",
-                   help="With --full-pipeline: stage 3's PX4/Gazebo training budget, in timesteps "
-                        "(default 20000 -- brief fine-tuning, not full training from scratch).")
-    p.add_argument("--finetune-workers", type=int, default=0, dest="finetune_workers", metavar="N",
-                   help="With --full-pipeline: requested stage-3 Ray worker count. Default 0 = auto, "
-                        "using ALL available px4_slot-capable nodes (stage 3 is real-time-paced, so "
-                        "unlike stage 1 it benefits from the whole cluster's PX4/Gazebo capacity -- "
-                        "more workers means near-linear wall-clock speedup). Pass a positive value to "
-                        "cap it lower; it is always capped at runtime to the number of px4_slot-capable "
-                        "nodes actually available (each PX4/Gazebo worker needs its own physical node).")
-    p.add_argument("--finetune-lr-scale", type=float, default=0.1, dest="finetune_lr_scale", metavar="FLOAT",
-                   help="With --full-pipeline: stage 3's learning rate as a fraction of stage 1's "
-                        "configured learning_rate (default 0.1 -- standard fine-tuning practice, avoids "
-                        "a fresh optimizer overcorrecting against a policy that's already most of the "
-                        "way there).")
-    p.add_argument("--detailed-logging", action="store_true", default=False, dest="detailed_logging",
-                   help="Capture per-message MAVLink telemetry (mavlink_telemetry.jsonl) and raw ns-3 "
-                        "LTE daemon request/response packets (lte_packets.jsonl) for every PX4/Gazebo "
-                        "instance, in addition to the always-on gz_sim.log/px4.log/sar_lte_daemon.log "
-                        "and this run's training_driver_seed<N>.log. Off by default (extra per-message "
-                        "I/O); intended for debugging/verification runs, not routine long training.")
     args, _ = p.parse_known_args(argv)
     return args
-
-
-def run_full_pipeline(args: argparse.Namespace) -> int:
-    """CLI entrypoint for --full-pipeline: looks up the requested single-
-    drone experiment and delegates to train_full_pipeline(). Mirrors
-    run_matrix()'s error-handling/summary-writing conventions but for a
-    single experiment/seed (the pipeline concept doesn't extend to a
-    multi-experiment sweep -- see train_full_pipeline()'s docstring for
-    why PX4/Gazebo backend is single-drone-only)."""
-    if not args.experiment:
-        print("[pipeline] FATAL: --full-pipeline requires --experiment <name> "
-              "(a single-drone experiment, e.g. px4_single_drone).", file=sys.stderr)
-        return 1
-    if args.experiment not in SAR_EXPERIMENTS:
-        print(f"[pipeline] FATAL: unknown experiment {args.experiment!r}.", file=sys.stderr)
-        return 1
-
-    log_dir = Path(args.log_dir)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    exp_cfg = SAR_EXPERIMENTS[args.experiment]
-
-    try:
-        summary = train_full_pipeline(
-            args.experiment, exp_cfg, seed=args.seed,
-            bulk_timesteps=args.timesteps,
-            finetune_timesteps=args.finetune_timesteps,
-            log_dir=log_dir,
-            finetune_workers=args.finetune_workers,
-            finetune_lr_scale=args.finetune_lr_scale,
-            px4_crossval_interval_s=args.px4_crossval_interval_seconds,
-            warm_start=getattr(args, "warm_start", ""),
-            detailed_logging=getattr(args, "detailed_logging", False),
-        )
-    except Exception as exc:
-        print(f"[pipeline] FATAL: {exc}", file=sys.stderr)
-        return 1
-
-    summary_path = log_dir / f"pipeline_summary_seed{args.seed}.json"
-    try:
-        with summary_path.open("w") as f:
-            json.dump(summary, f, indent=2, default=str)
-        print(f"[pipeline] wrote {summary_path}", flush=True)
-    except Exception as exc:
-        print(f"[pipeline] WARN: failed to write summary JSON: {exc}", flush=True)
-    return 0
 
 
 def main(argv: List[str] | None = None) -> int:
     _install_signal_handlers()
     args = parse_args(argv)
-    if getattr(args, "full_pipeline", False):
-        return run_full_pipeline(args)
     return run_matrix(args)
 
 

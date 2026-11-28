@@ -1,32 +1,14 @@
-"""Experiment config for static-target SAR training.
+"""Experiment definitions: paper 2's world (``BASE_EXPERIMENT``) and paper 3's cells (``paper3_experiment``, registered in ``SAR_EXPERIMENTS``).
 
-Single real-hardware target: one physical drone (see
-``single_drone_px4_experiment`` / ``SAR_EXPERIMENTS["px4_single_drone"]``),
-curriculum-driven across LTE severity via ``ppo.curriculum`` /
-``EnvPool.apply_env_overrides`` rather than a static offline sweep. LTE
-severity tiers (``LTE_SEVERITY_NAMES`` / ``LTE_SEVERITY_OVERRIDES``) remain
-here as the shared calibration data the curriculum schedules through, and
-as ``BASE_EXPERIMENT``'s shared reward/training defaults.
-
-(Sensor mode is not an experiment axis: the real hardware plan is a single
-fixed thermal camera -- see env/analytical_env.py's
-_compute_sensor_tod().  Victim behavior is not an experiment axis either:
-the real target is a stationary chemical hand warmer -- see
-env/detection_core.py's TARGET_TEMP_MIN_C/MAX_C and the removed
-env/victim_mobility.py, deleted 2026-07-03 once the target was fixed to
-something that never moves.)
-
-(An earlier version of this module built an 18-entry LTE x TOD x
-drone-team-size analytical matrix -- ``ideal_d3``/``ideal_d6``,
-``lte_harsh_d6``, etc. -- for a since-retired multi-drone swarm research
-track. Removed 2026-07-04 once the project settled on the single real
-backyard drone as the only target deployment; the env/ray_env_pool code
-underneath is still generic over ``n_drones`` if a multi-drone matrix is
-ever needed again.)
+Ten training cells, ``p3_<tier>_d<n>``: the five link tiers of paper 2 (ideal / mild / medium / harsh / extreme) for N = 3 and 6 drones. The protocol
+arms (paper 1's four, with and without FEC) are evaluation settings of a trained cell, not cells of their own (ppo/study.py). The optimiser, cluster and
+checkpoint cadence come from config/paper3.toml (settings/).
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List
+import math
+
+from typing import Any, Dict, List, Optional
 
 
 BASE_EXPERIMENT: Dict[str, Any] = {
@@ -406,74 +388,18 @@ BASE_EXPERIMENT: Dict[str, Any] = {
 }
 
 
-# ── LTE severity levels ────────────────────────────────────────────────────
-# Each entry overrides the five LTE channel knobs relative to BASE_EXPERIMENT.
-# Severity calibration (3GPP TR 36.873 Rural Macro reference):
-#   mild    — suburban / rural LoS links, modest fading.
-#   medium  — rural valley, partial NLoS, foliage shadowing.
-#   harsh   — dense forest / mountainous, mostly NLoS.
-#   extreme — remote wilderness, long range from nearest eNB.
-#
-# The ``bandwidth_mbps`` field is the shared cell channel bandwidth in MHz
-# (it doubles as a coarse throughput cap in Mbps via the Mbps≈MHz×1 SE
-# approximation used by the bw_factor heuristic).  Values are restricted to
-# the 3GPP TS 36.104 Table 5.6-1 valid LTE channel bandwidths:
-# {1.4, 3, 5, 10, 15, 20} MHz.  Severity tiers map to:
-#     mild=15, medium=10, harsh=5, extreme=3   (strictly monotonically
-# decreasing across the standard set).
-LTE_SEVERITY_NAMES: List[str] = ["lte_mild", "lte_medium", "lte_harsh", "lte_extreme"]
-
-# Maps severity name → dict of LTE overrides (channel knobs only).
-# Public (renamed from ``_LTE_SEVERITY_OVERRIDES``): consumed cross-module by
-# ``ppo.curriculum`` and ``env.detection_core``.  ``"ideal"`` mirrors the
-# perfect-link overrides used inline by ``single_drone_px4_experiment`` so
-# curriculum code can look up all three of its stages ("ideal" /
-# "lte_mild" / "lte_medium") uniformly by name instead of special-casing
-# ideal.
+# ── Paper 2's analytic link tiers ───────────────────────────────────────────
+# Paper 3 does NOT use them: its link is ns-3 LENA (env/lte_link.py, config "link"). The analytic block stays at the ideal values so the old
+# eta path (env/analytical_env.py _sample_lte_metrics_batch) is neutral; tests/test_lte_eta_formula.py still checks paper 2's formula.
 LTE_SEVERITY_OVERRIDES: Dict[str, Dict[str, Any]] = {
-    "ideal": {
-        "loss_rate": 0.0,
-        "latency_ms": 0.0,
-        "bandwidth_mbps": 100.0,
-        "path_loss_exp": 2.0,
-        "rural_shadowing_db": 0.0,
-    },
-    "lte_mild": {
-        "loss_rate": 0.03,
-        "latency_ms": 40.0,
-        "bandwidth_mbps": 15.0,         # 15 MHz — 3GPP TS 36.104 valid BW
-        "path_loss_exp": 2.4,
-        "rural_shadowing_db": 3.0,
-    },
-    "lte_medium": {
-        "loss_rate": 0.07,
-        "latency_ms": 90.0,
-        "bandwidth_mbps": 10.0,         # 10 MHz — 3GPP TS 36.104 valid BW
-        "path_loss_exp": 2.9,
-        "rural_shadowing_db": 5.0,
-    },
-    "lte_harsh": {
-        "loss_rate": 0.15,
-        "latency_ms": 150.0,
-        "bandwidth_mbps": 5.0,          # 5 MHz  — 3GPP TS 36.104 valid BW
-        "path_loss_exp": 3.4,
-        "rural_shadowing_db": 8.0,
-    },
-    "lte_extreme": {
-        "loss_rate": 0.25,
-        "latency_ms": 220.0,
-        "bandwidth_mbps": 3.0,          # 3 MHz  — 3GPP TS 36.104 valid BW
-        "path_loss_exp": 4.0,
-        "rural_shadowing_db": 12.0,
-    },
+    "ideal": {"loss_rate": 0.0, "latency_ms": 0.0, "bandwidth_mbps": 100.0, "path_loss_exp": 2.0, "rural_shadowing_db": 0.0},
+    "lte_mild": {"loss_rate": 0.03, "latency_ms": 40.0, "bandwidth_mbps": 15.0, "path_loss_exp": 2.4, "rural_shadowing_db": 3.0},
+    "lte_medium": {"loss_rate": 0.07, "latency_ms": 90.0, "bandwidth_mbps": 10.0, "path_loss_exp": 2.9, "rural_shadowing_db": 5.0},
+    "lte_harsh": {"loss_rate": 0.15, "latency_ms": 150.0, "bandwidth_mbps": 5.0, "path_loss_exp": 3.4, "rural_shadowing_db": 8.0},
+    "lte_extreme": {"loss_rate": 0.25, "latency_ms": 220.0, "bandwidth_mbps": 3.0, "path_loss_exp": 4.0, "rural_shadowing_db": 12.0},
 }
+LTE_SEVERITY_NAMES: List[str] = list(LTE_SEVERITY_OVERRIDES)[1:]
 
-# Backward-compat alias — this module's own builders (below) were written
-# against the private name before it was promoted to a public export.
-_LTE_SEVERITY_OVERRIDES = LTE_SEVERITY_OVERRIDES
-
-
-# ── Merge helpers ──────────────────────────────────────────────────────────
 
 def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
     """Recursively merge *override* into *base*, returning a new dict."""
@@ -491,207 +417,202 @@ def apply_overrides(config: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[s
     return deep_merge(config, overrides)
 
 
-# ── SAR_EXPERIMENTS registry ────────────────────────────────────────────────
-# Single entry: the real backyard drone (see single_drone_px4_experiment()
-# below). An earlier LTE x TOD x drone-team-size analytical matrix builder
-# lived here; removed 2026-07-04 (see module docstring).
+from settings import central as _central  # noqa: E402
 
+# The link tiers and protocol arms (env/lte_link.py runs them). PAPER2_TIERS is paper 2's published tier table (Thesis/wimob2026.tex, Table "LTE channel
+# tiers"): its configured loss, RTT and bandwidth go onto ns-3's controller link as written; its SINR is the target ns-3's excess loss is calibrated to
+# (simulation/ns3/bank.py calibrate).
+TIERS = ("ideal", "lte_mild", "lte_medium", "lte_harsh", "lte_extreme")
+DEGRADED = TIERS[1:]
+PAPER2_TIERS: Dict[str, Dict[str, float]] = {
+    "lte_mild": {"loss": 0.03, "rtt_ms": 64.0, "bw_mbps": 15.0, "sinr_db": 23.0},
+    "lte_medium": {"loss": 0.07, "rtt_ms": 94.0, "bw_mbps": 10.0, "sinr_db": 14.7},
+    "lte_harsh": {"loss": 0.15, "rtt_ms": 134.0, "bw_mbps": 5.0, "sinr_db": 7.1},
+    "lte_extreme": {"loss": 0.25, "rtt_ms": 184.0, "bw_mbps": 3.0, "sinr_db": -6.6},
+}
+PROTOCOLS = ("none", "observation", "action", "both")      # paper 1 (MobilityIoT 2026): which path is ACKed and retransmitted once
+ARMS = PROTOCOLS + tuple("fec_" + p for p in PROTOCOLS)    # with "fec_": one redundant copy of every message
+
+_C = _central()
+
+# ── Paper 3's experiment (docs/paper3.md) ────────────────────────────────────────────────────────────────────────────────────────────────────────
+# Paper 2's world (BASE_EXPERIMENT, checked key by key against PPO_3_LTE/PPO/sar/experiments.py): 5 x 5 km, 200 m cells, 625 waypoints per drone, 15 m/s at
+# 40 / 80 / 120 m, a 500 m optical sensor, ONE stationary victim, 60-minute missions, N = 3 or 6 drones from one pad at the centre with a 25 s dock swap.
+# Its link is ns-3 LENA built to paper 2's own specification (simulation/ns3/p2_lte.cc) in one of its five tiers, carrying each drone's report and command
+# as packets under one of paper 1's protocol arms (env/lte_link.py). Airframe limits are PX4 v1.14's multicopter defaults (MPC_ACC_HOR 3 m/s^2,
+# MPC_Z_VEL_MAX_UP 3 m/s, MPC_Z_VEL_MAX_DN 1.5 m/s) and the position law is the Godot airframe's (paper 2's KinematicQuadrotor approach law, Kp 0.7):
+# the Godot 4 airframe that flies the evaluations has the same (simulation/godot), so training and evaluation differ only in integration step.
+SURVEY_ALT_M = 120.0              # the one altitude every drone flies at (paper3_experiment)
+LKP_OFFSET_M = 750.0              # how far the belief prior's centre is from the victim (see paper3_experiment)
+KINEMATICS = {"position_law": "approach", "pid_accel_limit_mps2": 3.0, "climb_mps": 3.0, "descent_mps": 1.5}
 SAR_EXPERIMENTS: Dict[str, Dict[str, Any]] = {}
+CELLS: "tuple[str, ...]" = ()          # the ten training cells, in order (fleet size, then tier)
 
 
-def single_drone_px4_experiment(lte_severity: str = "ideal") -> Dict[str, Any]:
-    """Config for curriculum-driven single-drone PX4/Gazebo training,
-    scaled to a REAL 100 m x 100 m backyard (not the 5 km wilderness-SAR
-    world BASE_EXPERIMENT was calibrated for).
+def cell_name(n_drones: int, tier: str) -> str:
+    return f"p3_{tier}_d{n_drones}"
 
-    This builder produces the *starting* config for a single long-running
-    curriculum-driven training job (see ``ppo.curriculum``): one real drone,
-    LTE severity mutated in-place across training via
-    ``CurriculumScheduler``/``EnvPool.apply_env_overrides`` rather than picked
-    once at config-build time.
 
-    Every physical quantity below is rescaled from BASE_EXPERIMENT's 5 km /
-    120 m AGL wilderness-survey calibration down to a real backyard's scale
-    and must be read alongside the matching Gazebo world
-    (gazebo/sar_backyard_world.sdf), which places actual
-    tree/building/vegetation collision geometry at the SAME 100 m x 100 m
-    footprint and coordinate origin so the analytical belief/coverage model
-    here and the real PX4/Gazebo physics agree on where obstacles are:
+def parse_cell(name: str) -> "tuple[int, str]":
+    """(drones, tier) of a training cell's name, p3_<tier>_d<n>."""
+    if not name.startswith("p3_") or "_d" not in name:
+        raise ValueError(f"not a paper-3 cell: {name!r}")
+    tier, _, n = name[3:].rpartition("_d")
+    if tier not in TIERS or n not in ("3", "6"):
+        raise ValueError(f"not a paper-3 cell: {name!r} (tiers {TIERS}, drones 3 or 6)")
+    return int(n), tier
 
-      - ``world_km=0.1`` (100 m), ``cell_m=5`` -> 20x20=400 belief/coverage
-        cells (vs. 5 km / 200 m -> 25x25 for the wilderness matrix).
-      - ``action_grid_n=10`` -> 10 m per waypoint action cell.
-      - ``alt_levels_m=[3, 6, 10]``: low under-canopy pass (below typical
-        ornamental/young backyard tree crowns), mid (single-story eave/roof
-        height), high (just above the tallest tree in a residential yard) --
-        not the wilderness matrix's 40/80/120 m (that would put the drone
-        far above any real backyard obstacle, defeating obstacle-avoidance
-        training entirely).
-      - ``speed_mps=3.0``: careful navigation among trees/buildings/
-        vegetation, not the 15 m/s open-area survey speed (which would
-        cross this entire yard in ~7s and leave no time to react to
-        obstacles or domain-randomized wind).
-      - ``sensing_radius_m=12`` / ``coverage_radius_m=6``: a small onboard
-        camera's realistic detection/footprint radius at backyard altitudes,
-        not open-terrain long-range sensing.
-      - ``episode_steps=720`` (12 min at dt_s=1s) with ``rth.recharge_enable``
-        -> up to 3 sequential sorties per mission (recharge, not a fleet
-        swap -- see the ``rth`` block below). A single ~180-step sortie
-        geometrically caps achievable coverage at ~65% even for a perfect
-        lawnmower sweep: episode_steps x speed_mps = 540m max flight
-        distance, but a full-coverage sweep of the 100m x 100m yard at
-        coverage_radius_m=6 needs track_spacing=12m -> ~8.3 tracks x 100m =
-        833m (833/540≈0.65 ceiling). 3 sorties gives ~1620m of flight
-        budget against the same 833m requirement -- geometrically enough
-        for full coverage even with real turning/overshoot losses eaten
-        into the margin. (Found + fixed 2026-07-05; the original 180-step
-        single-sortie framing was "a short verification flight," which is a
-        different, legitimate objective from "maximize achievable coverage
-        of a real search area" -- this config now targets the latter.)
-      - ``lte_towers`` uses fraction values >1 (e.g. 5.0 -> 5.0*100m=500m):
-        the config schema always multiplies by ``world_km*1000``, so
-        deliberately using multipliers >1 places the eNB towers several
-        hundred metres OUTSIDE the yard -- a realistic suburban macrocell
-        standoff distance -- rather than literally inside the 100 m plot
-        (which the default 0.25/0.75 *fractions* would do, giving
-        unrealistically strong signal everywhere in the yard).
-      - Battery/controller timings (``arrival_radius_m``, ``action_hold_steps``,
-        LKP sigma) all shrunk proportionally -- see inline comments.
 
-    Real-hardware-driven deviations from BASE_EXPERIMENT:
-      - ``n_drones=1``: this targets one physical backyard vehicle (the whole
-        env is single-drone only now).
-      - ``rth.recharge_enable=True``: on low battery the vehicle returns home,
-        recharges, and resumes the SAME mission (up to 3 sorties) -- a real
-        single-vehicle capability, not the multi-drone fleet-swap mechanic
-        removed 2026-07-04 (see the ``rth`` block below).
-    """
-    lte_overrides = LTE_SEVERITY_OVERRIDES[lte_severity]
-    cfg = deep_merge(BASE_EXPERIMENT, {
-        "world_km": 0.1,
-        "cell_m": 5,
-        "action_grid_n": 10,
-        "n_drones": 1,
-        "n_victims": 1,
-        "episode_steps": 720,
-        "speed_mps": 3.0,
-        "alt_levels_m": [3.0, 6.0, 10.0],
-        # Terrain-safety margins scaled down from the 20m/40m wilderness
-        # defaults (which, at these altitudes, would force the drone to
-        # always fly at the single highest level regardless of local slope).
-        "agl_safety_margin_m": 1.0,
-        "slope_agl_bonus_m": 2.0,
-        "controller": {
-            # 3 m/s * 8 s = 24 m per hold -- a few action cells' worth of
-            # travel, not the wilderness 14s/15m/s=210m hold distance.
-            "action_hold_steps": 8,
-            # 1/3 of the 10 m action cell, mirroring BASE_EXPERIMENT's own
-            # arrival_radius_m = cell_m/3 convention at backyard scale.
-            "arrival_radius_m": 3.0,
+def with_link_split(cfg: Dict[str, Any], split: str) -> Dict[str, Any]:
+    """``cfg`` drawing its ns-3 bank from the runs of ``split``: "train" (training and its in-training evaluations; "val" is the same runs: checkpoint
+    selection happens during training) or "test" (the held-out runs: the study). A cell without a bank link is returned unchanged."""
+    lk = cfg.get("link")
+    if not lk or lk.get("tier", "ideal") == "ideal":
+        return cfg
+    return {**cfg, "link": {**lk, "split": "test" if split == "test" else "train"}}
+
+
+def paper3_experiment(n_drones: int, tier: str = "ideal", arm: str = "none", link_source: str = "bank", split: str = "train") -> Dict[str, Any]:
+    """One cell: ``n_drones`` (3 or 6) over link ``tier`` with protocol ``arm`` (none / observation / action / both, optionally fec_-prefixed).
+
+    Training uses ``arm = "none"`` (paper 2 had no application protocol); the evaluation applies every arm to the same trained policy. ``link_source``
+    "bank" = the ns-3 packet bank, "live" = ns-3 in lockstep (the bank's check); ``split`` = which ns-3 runs the bank draws ("train" for training,
+    "test" = the held-out quarter of the runs, for the study). Deviations from paper 2, each for a measured reason (docs/paper3.md):
+    the information-gain reward is zeroed in every tier (paper 2 zeroed it for harsh / extreme only: with it a random policy out-earns a full sweep),
+    the decision mask trains only on the steps a waypoint takes effect, the link is packets rather than an eta factor on the detection probability,
+    and the airframe has finite acceleration and climb rates."""
+    if n_drones not in (3, 6):
+        raise ValueError(f"paper 2's fleets are 3 or 6 drones, not {n_drones}")
+    if tier not in TIERS:
+        raise ValueError(f"unknown tier {tier!r}; one of {TIERS}")
+    if arm not in ARMS:
+        raise ValueError(f"unknown protocol arm {arm!r}; one of {ARMS}")
+    world_m = float(BASE_EXPERIMENT["world_km"]) * 1000.0
+    return deep_merge(BASE_EXPERIMENT, {
+        "n_drones": int(n_drones),
+        # One survey altitude, 120 m: the legal maximum in most places, paper 2's "most efficient altitude" (the sensor and the 500 m sensing radius are best there), and where the
+        # lawnmower flies. Paper 2 also lets the policy pick 40 / 80 / 120 m, but coverage does not depend on altitude and discovery events are rare, so the altitude head gets
+        # almost no signal: the trained policy flew at 40 m half the time and lost 15 points of discovery (0.85 against 1.00, time to find 755 s against 199 s with the same
+        # waypoints pinned at 120 m). A survey flies at one altitude.
+        "n_alt_levels": 1, "alt_levels_m": [SURVEY_ALT_M],
+        "lte": dict(LTE_SEVERITY_OVERRIDES["ideal"]),
+        "link": {"tier": tier, "arm": arm, "source": link_source, "split": split},
+        # The belief prior is paper 2's Gaussian around the last known position (sigma 750 m, peak 0.10), and the victim is NOT at its centre: sigma is the median distance
+        # between a last known position and where subjects are found (Koester 2008, ISRID), so the victim lies LKP_OFFSET_M from it in a random direction each episode.
+        # A prior centred exactly on the victim (the code's default, 0) makes the search a walk to the belief peak: no real last known position is that good.
+        "detection": {"sensor_mode": "optical", "lkp_offset_m": LKP_OFFSET_M},
+        "victims": {"mobility": {
+            "enabled": True,              # stationary victim; the flag keeps the belief diffusing as in paper 2's matrix
+            "behavior_probs": {"stationary": 1.0, "linear_feature": 0.0, "straight_line": 0.0, "wander": 0.0, "climbing": 0.0, "retrace": 0.0},
+            "time_of_day_mode": "fixed", "time_of_day_fixed": 0.5,
+        }},
+        "battery": {"home_x_m": world_m / 2.0, "home_y_m": world_m / 2.0},
+        "fleet": {
+            "swap_stations": int(n_drones), "swap_s": 25.0, "launch_stagger_s": 0.0, "takeoff_s": 0.0, "landing_s": 0.0,
+            "pad_spacing_m": 15.0, "voluntary_swap": False, "stagger_battery": True,
+            "separation_penalty": 0.0, "model_guard_holds": False, "hard_separation_m": 0.0,
+            **KINEMATICS,
         },
-        "battery": {
-            # max_drain = drain_per_step + drain_speed_coef = 0.0044/step at
-            # full speed -- PER SORTIE (the RTH/recharge cycle below repeats
-            # this, it does not change per-sortie drain). Over ~180-215
-            # steps of continuous full-speed flight before RTH safely arms:
-            # ~0.79-0.95 total drain, leaving little slack -- an efficient
-            # sortie barely avoids early RTH while any inefficiency
-            # (backtracking, hovering at high commanded speed, extra search
-            # passes) crosses the threshold and actually triggers RTH. This
-            # makes battery awareness a real, sometimes-binding constraint
-            # the policy has to learn each sortie, not one that's never
-            # approached (the previous 0.0015/0.0015 config left ~46%
-            # unused at episode end -- see the 2026-07-02 forensic audit
-            # finding on this).
-            "capacity_j": 1.0,
-            "drain_per_step": 0.0022,
-            "drain_speed_coef": 0.0022,
-            "low_threshold": 0.20,
-            "home_x_m": 50.0,
-            "home_y_m": 50.0,
-            "dead_penalty": 8.0,
-        },
-        # Single-vehicle recharge-and-resume (2026-07-05): after a low-battery
-        # RTH lands the drone, it recharges and re-launches the SAME mission
-        # up to max_sorties times -- see AnalyticalDetectionEnv.__init__'s
-        # comment on this block for why this is a real single-vehicle
-        # capability, not the multi-drone fleet-swap mechanic removed
-        # 2026-07-04. This is what makes episode_steps=720 (~3 sorties'
-        # worth) achieve meaningfully higher coverage than a single
-        # ~180-step sortie's ~65% geometric ceiling.
-        "rth": {
-            "recharge_enable": True,
-            # 25s matches the DJI Dock 2 autonomous battery-swap cycle
-            # (same value this codebase's now-removed fleet-swap model used).
-            "recharge_s": 25.0,
-            "max_sorties": 3,
-        },
-        "victims": {
-            # Must exceed episode_steps=720: window_end = window_start(0-60s)
-            # + survival_s, so survival_min_s=820 guarantees window_end > 720
-            # regardless of window_start/survival_s draw -- same reasoning as
-            # the original 180-step calibration (a lower value risks an
-            # unwinnable-by-construction subset of episodes where the window
-            # closes before a sortie can realistically reach the victim),
-            # rescaled for the new 3-sortie episode length. survival_max_s
-            # keeps the same ~1.4x ratio to survival_min_s the original
-            # 200/300 pair used.
-            "survival_min_s": 820.0,
-            "survival_max_s": 1150.0,
-            "time_of_day_mode": "random",
-        },
-        "detection": {
-            "sensing_radius_m": 12.0,
-            "coverage_radius_m": 6.0,
-            # LKP prior spread: Koester-style find-distance prior rescaled
-            # from the 750 m wilderness value to a yard-appropriate radius.
-            "lkp_sigma_m": 15.0,
-            # This is the one experiment with a real Gazebo world/vehicle
-            # carrying an actual thermal camera sensor (see
-            # gazebo/models/sar_x500_1500g_base/model.sdf) -- the only
-            # config where real-time YOLOv9t detection (detector/realtime.py)
-            # has anything to subscribe to. Purely observational: logged to
-            # real_detections.csv, never folds into obs/reward (see
-            # PX4GazeboDetectionEnv.step()).
-            "realtime_enabled": True,
-        },
-        "lte": lte_overrides,
-        # Fractions >1 deliberately place towers hundreds of metres OUTSIDE
-        # the 100 m yard (world_km=0.1 -> *1000 = 100 m per unit fraction) --
-        # a realistic suburban macrocell standoff, not literally-in-the-yard
-        # towers the default 0.25/0.75 wilderness fractions would imply here.
-        "lte_towers": [[5.0, 0.5], [-4.0, 0.5]],
-        "reward": {
-            # near_threshold_bonus_coef: REVERTED to 0.0 (the mechanism's own
-            # default) 2026-07-06 after a seed-44 validation run. The 10.0
-            # value tried the same day was meant to reward sticking with a
-            # near-confirmed victim cell rather than moving on (see the
-            # coefficient's __init__ comment in AnalyticalDetectionEnv for
-            # the mechanic) -- but seed-44 stagnated at best_combined=0.386
-            # for 17M+ steps (43% of the training budget) and never once
-            # reached the mixed_severe curriculum stage, versus seed-42/43
-            # (same experiment, coef=0.0) both reaching mixed_severe early
-            # and posting best_combined>=0.53. Consistent with the
-            # coefficient causing the policy to loiter near suspected-but-
-            # unconfirmed cells (more common, and lasting longer, whenever
-            # tp_eff is reduced -- i.e. more often under mixed-severity
-            # curriculum stages than pure "ideal") instead of sweeping
-            # broadly, suppressing the exploration/coverage signal the
-            # curriculum's advance threshold depends on. Not disproven with
-            # a controlled ablation (n=1 vs n=2), but the evidence was
-            # strong enough not to carry a live, unvalidated regression into
-            # the next run. The mechanism itself (near_threshold_bonus_coef,
-            # env/analytical_env.py) stays implemented and tested in
-            # isolation (tests/test_analytical_env.py::TestNearThresholdBonus)
-            # in case a smaller value or a different shaping approach is
-            # worth trying later -- just not enabled here for now.
-            "near_threshold_bonus_coef": 0.0,
-        },
+        "reward": {"dispersion_coef": 0.08, "info_gain_coef": 0.0},
+        "training": deep_merge(BASE_EXPERIMENT["training"], _C.training_block()),
     })
-    return cfg
 
 
-# Registered under a stable name so the existing CLI entrypoint
-# (`--experiment px4_single_drone --sim-backend px4_gazebo --curriculum`)
-# can reach it without a separate code path for curriculum-driven runs.
-SAR_EXPERIMENTS["px4_single_drone"] = single_drone_px4_experiment("ideal")
+for _n in (3, 6):
+    for _t in TIERS:
+        SAR_EXPERIMENTS[cell_name(_n, _t)] = paper3_experiment(_n, _t)
+CELLS = tuple(cell_name(n, t) for n in (3, 6) for t in TIERS)
+
+# ---------------------------------------------------------------------------------------------------------------- v7 (docs/paper3_v7_plan.md)
+V7_ARMS = ARMS + ("adaptive",)       # paper 1's arms for the frames and the commands, + the transport a fielded system ships (training, D5)
+V7_MISSION_S = 4800                  # 80 min (user, 2026-11-27; was 1 h): with the realistic X500 cycle six drones need ~80 min to image ~90 % of the 3 km area
+V7_SWATH_HALF_M = 23.0               # the lawnmower's track spacing / 2: a 57.6 m swath (8 mm lens at 120 m) with 20 % sidelap
+V7_RADIO_WORLD_M = 5000.0            # the ns-3 world (paper 2's two eNBs + 10 neighbour sites, the calibrated tiers)
+# The planner's search area around the LKP (side, km) and the action (= belief) cell, the block one assignment surveys (2026-11-27, measured
+# with the realistic fleet -- full packs, 60 s takeoff, 90 s landing, 75 s swaps, 15 min packs, 12 m/s -- 32 one-hour missions per setting,
+# belief-greedy controller, JUSTIFY.md): 3 km is the prior's +-2 sigma (91 % of the probability; kept by the user); 500 m blocks (11 tracks,
+# ~10 min) fit about one sortie and gave the best discovery / time to find (N = 6: 0.69 / 0.88 / 1417 s; 375 m 0.63 / 0.72 / 1808 s; 600 m
+# 0.70 / 0.66 / 1982 s -- 600 m blocks, ~14 min, were cut short by most battery returns); 200 m cells cost ~120 s for 77 s of track (turns).
+V7_SEARCH_KM = 3.0
+V7_CELL_M = 500
+assert abs(V7_SEARCH_KM * 1000.0 / V7_CELL_M - round(V7_SEARCH_KM * 1000.0 / V7_CELL_M)) < 1e-9, "the search area must be whole action cells"
+V7_SPEED_MPS = 12.0                  # survey speed (PX4's default MPC_XY_VEL_MAX); see v7_experiment
+V7_SWATH_M = 1280 * 120.0 / (8.0e-3 / 3.0e-6)      # 57.6 m: the 8 mm lens' footprint across the track at 120 m
+V7_SIDELAP = 0.2
+# The MAVLink mission one block's sweep uploads: 2 waypoints per track (env/v7_sensing.V7Sensing.sweep). ns-3 measures uploads of exactly this
+# size (simulation/ns3/v7_bank.py --mission-items, the live link): 2026-11-27 the banks still measured 10 (the old 200 m sweep).
+V7_MISSION_ITEMS = 2 * int(math.ceil(V7_CELL_M / (V7_SWATH_M * (1.0 - V7_SIDELAP)) - 1e-9))
+V7_LKP_SIGMA_M = 750.0               # the prior's (and the person's) spread around the LKP, per axis (paper 2's prior)
+
+
+def v7_cell_name(n_drones: int, tier: str) -> str:
+    return f"v7_{tier}_d{n_drones}"
+
+
+def v7_experiment(n_drones: int, tier: str = "ideal", arm: str = "adaptive", link_source: str = "bank", split: str = "train") -> Dict[str, Any]:
+    """One v7 cell: paper 3's world and fleet (paper3_experiment) with the realistic network and camera (env/v7_link.py, env/v7_sensing.py):
+    camera frames over LTE with the arm's transport, evidence applied on delivery, the policy assigning 200 m cells to search (each cell's sweep is
+    uploaded by the MAVLink mission protocol and flown onboard), PX4's datalink-loss failsafe, a one-hour mission."""
+    if arm not in V7_ARMS:
+        raise ValueError(f"unknown v7 arm {arm!r}; one of {V7_ARMS}")
+    base = paper3_experiment(n_drones, tier)
+    return deep_merge(base, {
+        "link": {"model": "v7", "tier": tier, "arm": arm, "source": link_source, "split": split, "radio_world_m": V7_RADIO_WORLD_M},
+        "episode_steps": V7_MISSION_S,
+        # arrival within 10 m ends a sweep leg; a drone mid-sweep is never re-tasked (env/v7_sensing.choosing), and the hold (900 s) is longer
+        # than any transit in the 3 km area (4.2 km / 15 m/s = 283 s)
+        "controller": {"arrival_radius_m": 10.0, "action_hold_steps": 900},
+        "camera": {"f_px": 8.0e-3 / 3.0e-6, "img_w": 1280, "img_h": 720, "person_m": 0.5, "sidelap": V7_SIDELAP, "detect_s": 0.13},
+        # THE SEARCH AREA (2026-11-27). A real mission does not search a whole 5 x 5 km map with a 58 m swath (six drones image ~12 km2 an
+        # hour: the lawnmower covered 0.48 of 25 km2); the planner draws a search area around the last known position sized to the resources
+        # and launches from there. The environment's world is that area (V7_SEARCH_KM, 200 m action cells), the base at its centre (the LKP),
+        # and each episode places it somewhere in the 5 km radio world (env/v7_sensing.py), so the calibrated network is unchanged.
+        "world_km": V7_SEARCH_KM, "cell_m": V7_CELL_M, "action_grid_n": int(round(V7_SEARCH_KM * 1000.0 / V7_CELL_M)),
+        "battery": {"home_x_m": V7_SEARCH_KM * 500.0, "home_y_m": V7_SEARCH_KM * 500.0,
+                    # THE AIRFRAME (2026-11-27, JUSTIFY.md): a Holybro X500 V2 is rated ~18 min of hover on a 4S 5000 mAh pack with NO payload;
+                    # with the camera, Pi, modem and mount (~300 g) ~15 min. Drain per second at full survey speed = 1/900 (15 min to empty), hover
+                    # ~1/1000 (16.7 min): a quadrotor at 10-12 m/s needs about its hover power. (Paper 2/3: 20.8 min, hover 40 % cheaper than cruise.)
+                    "drain_per_step": 0.001, "drain_speed_coef": 0.000111},
+        # Survey speed 12 m/s: PX4's default horizontal limit (MPC_XY_VEL_MAX); paper 2 flew 15 m/s. At 1 frame/s a ground point is in ~2.7 frames.
+        "speed_mps": V7_SPEED_MPS,
+        # The person is drawn from the prior's own Gaussian around the LKP (sigma 750 m per axis), truncated to the area; the prior is centred
+        # on the LKP. (Paper 3 up to here: anywhere in the map, the prior's centre exactly 750 m away.) A stationary person: no belief smoothing
+        # (it re-spread searched-out probability, which the search reward below would pay for twice).
+        # The incident's probability map (2026-11-27): the person walked 400-900 m from the LKP in a direction drawn per incident (a trail, a
+        # drainage, a phone ping), and the planner's prior is centred there; the search area stays centred on the LKP (where the team is). With
+        # the prior always on the LKP every mission had the same map: CPPO learned one fixed plan and the lawnmower's centre-out bands already
+        # were one (paired, 96 missions, N = 3: discovery -0.06 [-0.18, +0.06]) -- nothing for a belief-guided search to use.
+        "victims": {"placement": "lkp_gaussian", "margin_m": 25.0, "dies_at_window_end": False, "travel_m": [400.0, 900.0]},
+        "detection": {"coverage_radius_m": V7_SWATH_HALF_M, "lkp_offset_m": 0.0, "lkp_sigma_m": V7_LKP_SIGMA_M, "belief_diffuse_sigma": 0.0,
+                      "belief_floor": 0.001},
+        # THE REWARD, dense and aligned with the mission (2026-11-27): the first v7 training never learned (entropy at ln 625 for 3 M steps,
+        # explained variance ~0) because its terms were tuned for 20-minute missions with a 300 m sensor: a 500 x coverage lump at the end of the
+        # hour (beyond the 333 s horizon), a -200 when the person's survival window closed (most hours, at a random time), 3 per 200 m cell
+        # half imaged and paper 2's dispersion bonus (larger than the search terms). Now: 500 x the area newly imaged (the same total as the
+        # terminal bonus, paid as it is earned), 200 x the prior probability searched out (search theory's probability of success), the
+        # find (200 x the survival weight, unchanged).
+        # Potential-based shaping (Ng et al. 1999, env/v7_sensing.potential): a cell's expected search reward is credited when a drone commits to
+        # it and drawn down as it is earned; the optimal policy is unchanged. Without it the second v7 probe's policy stayed ~uniform: a choice's
+        # payoff arrives over the next ~10 min, the advantage (lambda 0.95) sees ~20 s of transit, which looks the same for every cell.
+        "reward": {"coverage_dense_coef": 500.0, "pos_coef": 200.0, "coverage_terminal_coef": 0.0, "exploration_coef": 0.0, "lost_penalty": 0.0,
+                   "terminal_mse_coef": 0.0, "dispersion_coef": 0.0, "potential_shaping": True},
+        # Drones launch 10 s apart (each from its own pad), as a crew launches a fleet; with simultaneous launches every drone asked for its first
+        # cell in the same second and an argmax readout sent them all to the same one.
+        # THE SORTIE CYCLE (2026-11-27): every drone launches on a FULL pack, 10 s apart (paper 2's stagger_battery started drones 2..N on 84..18 %
+        # charge, which no crew does); launch -> survey height 60 s (PX4 takeoff + climb to 120 m at ~2-3 m/s); landing 90 s (RTL descent at ~1.5 m/s,
+        # 0.7 m/s near the ground; it also enlarges the return reserve, which is dynamic: 1.3 x time home + 5 s + landing, as PX4's remaining-flight-time
+        # failsafe); a crew pack swap 75 s (land, disarm, swap, arm); spare packs unlimited (a field charging station: ~4-5 packs per drone-hour).
+        "fleet": {"launch_stagger_s": 10.0, "stagger_battery": False, "takeoff_s": 60.0, "landing_s": 90.0, "swap_s": 75.0},
+        # The cell network at 3x the body's learning rate and a 0.01 entropy bonus (2026-11-27). Paper 3's 10x (cell_lr_mult) made up for a
+        # policy gradient diluted by the non-deciding samples; with the loss over the deciding samples only, and the KL guard not yet per
+        # decision, one update made the policy deterministic (third probe); at 1x it learned slowly (fifth probe: below belief-greedy at 640k).
+        # desync_first_episode: each training env's first mission ends at a random step (ppo/ray_env_pool.py), so the pool's missions do not
+        # ask for cells in lockstep bursts (with ~12-minute sweeps most rollouts otherwise held no decision).
+        "training": {"cell_lr_mult": 3.0, "entropy_coef": 0.01, "entropy_coef_final": 0.01, "desync_first_episode": True},
+    })
+
+
+for _n in (3, 6):
+    for _t in TIERS:
+        SAR_EXPERIMENTS[v7_cell_name(_n, _t)] = v7_experiment(_n, _t)
+V7_CELLS = tuple(v7_cell_name(n, t) for n in (3, 6) for t in TIERS)

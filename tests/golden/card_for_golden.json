@@ -1,0 +1,72 @@
+{
+  "detector": "marker_yolov9t",
+  "created_utc": "2026-10-30T06:00:40+00:00",
+  "eval_set": "markers/card_eval",
+  "alt_levels_m": [
+    4.0,
+    6.0,
+    9.0
+  ],
+  "images": 450,
+  "gt_per_level": [
+    166,
+    150,
+    163
+  ],
+  "frames_per_level": [
+    150,
+    150,
+    150
+  ],
+  "frames_out_of_altitude_range": 0,
+  "recall": [
+    0.8855,
+    0.8933,
+    0.8589
+  ],
+  "recall_ci95": [
+    [
+      0.828,
+      0.925
+    ],
+    [
+      0.834,
+      0.933
+    ],
+    [
+      0.797,
+      0.904
+    ]
+  ],
+  "low_support_levels_m": [],
+  "fp_per_frame": [
+    0.0133,
+    0.02,
+    0.02
+  ],
+  "fp_cell": [
+    0.00681,
+    0.00455,
+    0.00202
+  ],
+  "focal_px": 550.0,
+  "sigma_ratio": 2.0,
+  "env": {
+    "base_tp": 0.9503,
+    "fp_rate": 0.00681,
+    "tp_alt_scale": [
+      0.9913,
+      1.0,
+      0.9615
+    ],
+    "fp_alt_scale": [
+      1.0,
+      0.6674,
+      0.297
+    ]
+  },
+  "paper": "a4",
+  "model": "/home/odero/PPO_DEPLOY/detector/models/marker_yolov9t.pt",
+  "model_sha256": "3d013f2c15d4e0d97d5fb4cc81b85071cc19845beadbab18a79207e642df641d",
+  "conf": 0.4
+}

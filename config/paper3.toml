@@ -1,0 +1,33 @@
+# Paper 3 (docs/paper3.md): what a training run chooses. The world, the ns-3 link tiers and the protocol arms are code (ppo.config.paper3_experiment,
+# env/lte_link.py); every default here is paper 2's recipe.
+#
+#   SAR_CONFIG=config/paper3.toml python -m ppo.train_sar --experiment p3_lte_harsh_d6 --seed 42 --log-dir logs/paper3/...
+#   (cluster/run_paper3.sh trains all ten cells x three seeds and runs the study)
+
+[run]
+experiment = "p3_ideal_d6"
+log_root = "logs/paper3"
+seeds = [42, 43, 44]
+timesteps = 3_000_000                           # per cell and seed (paper 2: 2 M)
+checkpoint_interval_steps = 500_000
+expected_sps = 750.0                            # for ETAs only
+
+[ppo]
+learning_rate = 1e-3                            # DEVIATION from paper 2 (1e-4 -> 1e-5): see docs/paper3.md, "Pilot". At paper 2's rate and with its plain MLP head the policy did not move
+lr_final = 1e-4                                 # in 55 updates (entropy and KL constant to 4 decimals). The waypoint head is now spatial (ActorCritic.cell_net) and learns the search.
+cell_lr_mult = 10                               # The spatial head's 169 weights start near zero (a uniform policy) and take 10x the body's rate: ideal N = 6 reaches 0.98 coverage /
+                                                # 1.00 discovery in 13 updates. Revert (not advised: the policy stays uniform) = 1.
+eval_temperature = 0.0                          # argmax readout, as paper 2 scored its policies (the in-training evaluation, best-model selection and the study all read the same way)
+deconflict = false                              # paper 2 has no separation layer
+nominal_world_prob = 0.0                        # no domain randomisation
+target_lock = false                             # DEVIATION: paper 2 freezes the learning rate once one evaluation reads 0.92 coverage AND discovery. Here that happens at update 13, at 0.946 / 0.933,
+                                                # long before the policy is good (belief-greedy reaches 0.98 / 1.00 and finds the victim 3x faster than the lawnmower); best-model selection guards regressions.
+decision_mask = true                            # train only on the steps where a waypoint takes effect (14 s hold: 13 of 14 samples are noise)
+
+[cluster]
+use_ray = true
+ray_workers = 0                                 # 0 = as many as the cluster allows
+envs_per_worker = 4
+torch_threads = 8
+min_nodes = 4
+min_cpus = 32

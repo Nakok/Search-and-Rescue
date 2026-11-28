@@ -1,0 +1,1 @@
+source: https://gitlab.com/nsnam/ns-3-dev/-/raw/ns-3.41/src/lte/model/fading-traces/fading_trace_EVA_60kmph.fad (ns-3.41, shipped with LENA)

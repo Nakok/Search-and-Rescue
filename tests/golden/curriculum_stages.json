@@ -1,0 +1,155 @@
+[
+ {
+  "advance_threshold": 0.72,
+  "base_severity_weights": {
+   "ideal": 1.0
+  },
+  "domain_rand": {
+   "battery_capacity_scale_range": [
+    1.0,
+    1.0
+   ],
+   "camera_latency_ms_range": [
+    0.0,
+    0.0
+   ],
+   "fp_noise_scale_range": [
+    1.0,
+    1.0
+   ],
+   "gps_noise_xy_std_m_range": [
+    0.0,
+    0.0
+   ],
+   "mass_kg_range": [
+    1.2,
+    1.2
+   ],
+   "tp_noise_scale_range": [
+    1.0,
+    1.0
+   ],
+   "wind_dir_deg_range": [
+    0.0,
+    360.0
+   ],
+   "wind_speed_mps_range": [
+    0.0,
+    0.0
+   ]
+  },
+  "max_evals_before_advance": 14,
+  "min_episodes_before_advance": 8,
+  "name": "ideal_bootstrap",
+  "severity_weights": {
+   "ideal": 1.0
+  },
+  "within_episode_transition_prob": 0.0
+ },
+ {
+  "advance_threshold": 0.61,
+  "base_severity_weights": {
+   "ideal": 0.35,
+   "lte_medium": 0.3,
+   "lte_mild": 0.35
+  },
+  "domain_rand": {
+   "battery_capacity_scale_range": [
+    0.85,
+    1.05
+   ],
+   "camera_latency_ms_range": [
+    50.0,
+    250.0
+   ],
+   "fp_noise_scale_range": [
+    1.0,
+    1.3
+   ],
+   "gps_noise_xy_std_m_range": [
+    0.0,
+    3.0
+   ],
+   "mass_kg_range": [
+    1.1,
+    1.5
+   ],
+   "tp_noise_scale_range": [
+    0.9,
+    1.0
+   ],
+   "wind_dir_deg_range": [
+    0.0,
+    360.0
+   ],
+   "wind_speed_mps_range": [
+    0.0,
+    8.0
+   ]
+  },
+  "max_evals_before_advance": 14,
+  "min_episodes_before_advance": 8,
+  "name": "mixed_moderate",
+  "severity_weights": {
+   "ideal": 0.35,
+   "lte_medium": 0.3,
+   "lte_mild": 0.35
+  },
+  "within_episode_transition_prob": 0.25
+ },
+ {
+  "advance_threshold": 0.53,
+  "base_severity_weights": {
+   "ideal": 0.2,
+   "lte_extreme": 0.05,
+   "lte_harsh": 0.08,
+   "lte_medium": 0.37,
+   "lte_mild": 0.3
+  },
+  "domain_rand": {
+   "battery_capacity_scale_range": [
+    0.85,
+    1.05
+   ],
+   "camera_latency_ms_range": [
+    50.0,
+    250.0
+   ],
+   "fp_noise_scale_range": [
+    1.0,
+    1.3
+   ],
+   "gps_noise_xy_std_m_range": [
+    0.0,
+    3.0
+   ],
+   "mass_kg_range": [
+    1.1,
+    1.5
+   ],
+   "tp_noise_scale_range": [
+    0.9,
+    1.0
+   ],
+   "wind_dir_deg_range": [
+    0.0,
+    360.0
+   ],
+   "wind_speed_mps_range": [
+    0.0,
+    8.0
+   ]
+  },
+  "max_evals_before_advance": 0,
+  "min_episodes_before_advance": 20,
+  "name": "mixed_severe",
+  "severity_weights": {
+   "ideal": 0.2,
+   "lte_extreme": 0.05,
+   "lte_harsh": 0.08,
+   "lte_medium": 0.37,
+   "lte_mild": 0.3
+  },
+  "within_episode_transition_prob": 0.4
+ }
+]

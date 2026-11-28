@@ -1,0 +1,18 @@
+; Paper 3's flight simulator: Godot 4.3 (mono), headless, 100 Hz physics, lockstep with the Python environment (env/godot_flight.py).
+config_version=5
+
+[application]
+
+config/name="P3Flight"
+run/main_scene="res://Main.tscn"
+config/features=PackedStringArray("4.3", "C#")
+
+[dotnet]
+
+project/assembly_name="P3Flight"
+
+[physics]
+
+common/physics_ticks_per_second=100
+common/max_physics_steps_per_frame=1
+common/physics_jitter_fix=0.0
